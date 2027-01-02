@@ -10,7 +10,7 @@ use crate::analysis::field_effects::{FnEffectSummary, VecResizeEffect};
 use crate::analysis::heap::{is_global_vec_ty, is_unsafe_cell_descriptor};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId,
+    Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueDef, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, StandardOperation, TypeId};
 use crate::jir::types::{
@@ -23,8 +23,9 @@ use crate::lower::semantic_ops;
 use crate::opt::dynamic_witness::{ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
 
 use super::key::{
-    is_cse_result_ty, is_pure_str_to_bytes_cast, peeled_desc, LoadKey, NativeMapKeyKey, OperandKey,
-    PlaceRoot, ProjKey, PureBinOp, PureCastKind, RecvKey, StdReadOp,
+    indirect_deref_needs_clone, is_cse_result_ty, is_pure_non_ptr_scalar_ty,
+    is_pure_str_to_bytes_cast, peeled_desc, LoadKey, NativeMapKeyKey, OperandKey, PlaceRoot,
+    ProjKey, PureBinOp, PureCastKind, RecvKey, StdReadOp,
 };
 use super::rewrite::GvnState;
 
@@ -40,6 +41,150 @@ pub(in crate::opt) const FLAG_NON_PROJ_USE: u8 = 1 << 4;
 pub(in crate::opt) type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
 
 pub(super) type PendingStores = BTreeMap<(PlaceRoot, Vec<ProjKey>), (usize, TypeId)>;
+
+/// Maximum number of transitive interior sub-object / immutable-borrow values audited for a
+/// single indirect `OpKind::Deref(ptr)` before failing closed.
+const MAX_INDIRECT_AUDIT_VALUES: usize = 64;
+
+/// Location of a value use recorded in [`IndirectUseIndex`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IndirectUseLoc {
+    PlainOp { bb: RBlockId, idx: u32 },
+    TermOrInvoke,
+}
+
+/// Compact per-value use index built lazily only when a function has at least two eligible
+/// indirect `OpKind::Deref` ops.
+pub(super) struct IndirectUseIndex {
+    uses: IndexVec<ValueId, Vec<IndirectUseLoc>>,
+}
+
+impl IndirectUseIndex {
+    /// Returns `None` with zero allocations when `func` has fewer than two eligible indirect
+    /// `OpKind::Deref` ops; otherwise collects every value's use sites in one linear pass.
+    pub(super) fn build_if_needed(func: &Func, table: &TypeTable) -> Option<Self> {
+        let mut indirect_derefs = 0u32;
+        'scan: for block in &func.blocks {
+            for op in &block.plain_ops {
+                if matches!(op.kind, OpKind::Deref(_)) {
+                    if let Some(res) = op.result {
+                        if indirect_deref_needs_clone(table, func.values[res]).is_some() {
+                            indirect_derefs += 1;
+                            if indirect_derefs >= 2 {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if indirect_derefs < 2 {
+            return None;
+        }
+        let mut uses: IndexVec<ValueId, Vec<IndirectUseLoc>> =
+            IndexVec::from_elem(Vec::new(), func.values.len());
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for (idx, op) in block.plain_ops.iter().enumerate() {
+                let loc = IndirectUseLoc::PlainOp {
+                    bb,
+                    idx: idx as u32,
+                };
+                op.kind.for_each_use(|u| {
+                    let list = &mut uses[u];
+                    if list.last().copied() != Some(loc) {
+                        list.push(loc);
+                    }
+                });
+            }
+            let term_loc = IndirectUseLoc::TermOrInvoke;
+            if let Some(invoke_op) = block.invoke_op() {
+                invoke_op.kind.for_each_use(|u| {
+                    let list = &mut uses[u];
+                    if list.last().copied() != Some(term_loc) {
+                        list.push(term_loc);
+                    }
+                });
+            }
+            block.term.for_each_use(|u| {
+                let list = &mut uses[u];
+                if list.last().copied() != Some(term_loc) {
+                    list.push(term_loc);
+                }
+            });
+        }
+        Some(Self { uses })
+    }
+}
+
+/// Audited read-only and deadness summary for one indirect `OpKind::Deref(ptr)` value.
+pub(super) enum IndirectDerefAudit {
+    /// Value has no live (non-no-op-`Drop`) uses; leave untouched for DCE.
+    Unused,
+    /// Value (or a transitive interior sub-object / immutable borrow) mutates, moves, or escapes.
+    Escaping,
+    /// Value and every transitive interior sub-object / immutable borrow is strictly read-only.
+    ReadOnly {
+        all_uses_in_def_block: bool,
+        max_use_idx_in_def_block: u32,
+        interior_objs: Vec<ValueId>,
+    },
+}
+
+/// Stored metadata for a strictly read-only indirect `OpKind::Deref(ptr)` recorded in `loads`.
+pub(super) struct IndirectDerefRecord {
+    pub(super) def_bb: RBlockId,
+    pub(super) merge_epoch: u32,
+    pub(super) all_uses_in_def_block: bool,
+    pub(super) max_use_idx_in_def_block: u32,
+    pub(super) interior_objs: Vec<ValueId>,
+}
+
+/// Function-wide reuse state for a recorded read-only indirect `OpKind::Deref(ptr)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IndirectReuseState {
+    /// Already reused by at least one Case 1 read-only `Deref` consumer. May still serve further
+    /// Case 1 read-only consumers, but cannot be handed off via Case 2 because it now has
+    /// additional uses beyond its original pre-scan range.
+    SharedReadOnly,
+    /// Already handed off to one Case 2 escaping/mutating `Deref` consumer. Consumed: cannot be
+    /// reused by any subsequent Case 1 or Case 2 `Deref`.
+    HandedOff,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrackKind {
+    InteriorObj,
+    InteriorRef,
+}
+
+enum UseAuditStep {
+    Leaf,
+    Push(ValueId, TrackKind),
+    Reject,
+}
+
+fn path_uses_val(path: &[Proj], v: ValueId) -> bool {
+    path.iter()
+        .any(|step| matches!(step, Proj::Index(idx) if *idx == v))
+}
+
+fn to_indirect_deref_load_key(key: LoadKey) -> Option<LoadKey> {
+    match key {
+        LoadKey::Place { root, path, ty } => Some(LoadKey::IndirectDerefPlace { root, path, ty }),
+        LoadKey::RawPlace {
+            root,
+            path,
+            ptr_ty,
+            ty,
+        } => Some(LoadKey::IndirectDerefRawPlace {
+            root,
+            path,
+            ptr_ty,
+            ty,
+        }),
+        _ => None,
+    }
+}
 
 /// Pre-scans `func` in a single pass to index op definitions and pack moved/mutated/written
 /// flags per value (avoiding `DefUse::of`'s full use-count walk and 3 separate bool tables).
@@ -2131,7 +2276,9 @@ impl GvnState<'_> {
             LoadKey::Place { root, .. }
             | LoadKey::RawPlace { root, .. }
             | LoadKey::ThinBorrow { root, .. }
-            | LoadKey::IndirectObjectField { root, .. } => !is_written_root(*root),
+            | LoadKey::IndirectObjectField { root, .. }
+            | LoadKey::IndirectDerefPlace { root, .. }
+            | LoadKey::IndirectDerefRawPlace { root, .. } => !is_written_root(*root),
             LoadKey::StdRead { recv, .. }
             | LoadKey::NativeMapLen { recv, .. }
             | LoadKey::NativeMapIsEmpty { recv, .. }
@@ -2287,6 +2434,7 @@ impl GvnState<'_> {
                 native_map_recv_is_freeze_shared(freeze_cx, recv)
                     && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
             }
+            // RawPlace, IndirectDerefPlace, IndirectDerefRawPlace, and Rc pointer-eq fail closed.
             _ => false,
         });
         self.diamond_loads.clear();
@@ -2439,6 +2587,7 @@ impl GvnState<'_> {
                 native_map_recv_is_freeze_shared(freeze_cx, recv)
                     && native_map_key_is_freeze_or_scalar(freeze_cx, *key)
             }
+            // RawPlace, IndirectDerefPlace, IndirectDerefRawPlace, and Rc pointer-eq fail closed.
             _ => false,
         });
         self.diamond_loads.clear();
@@ -2636,7 +2785,8 @@ impl GvnState<'_> {
                 matches!(lhs, RecvKey::Place { root, path } if is_disjoint(*root, path))
                     && matches!(rhs, RecvKey::Place { root, path } if is_disjoint(*root, path))
             }
-            LoadKey::RawPlace { .. } => false,
+            LoadKey::IndirectDerefPlace { root, path, .. } => is_disjoint(*root, path),
+            LoadKey::IndirectDerefRawPlace { .. } | LoadKey::RawPlace { .. } => false,
         });
         self.diamond_loads.clear();
         self.thin_borrows.retain(|(root, path), &(_, is_mut)| {
@@ -2859,6 +3009,524 @@ impl GvnState<'_> {
         }
     }
 
+    fn classify_interior_obj_use(&self, func: &Func, op: &Op, u: ValueId) -> UseAuditStep {
+        use mires_jir_ssa::repr::NativeMapAction;
+
+        match &op.kind {
+            OpKind::Discriminant(base) if *base == u => UseAuditStep::Leaf,
+            OpKind::Drop {
+                root: Root::Value(rv),
+                path,
+                glue: DropGlue::None,
+            } if *rv == u && !path_uses_val(path, u) => UseAuditStep::Leaf,
+            OpKind::Field { base, .. } if *base == u => {
+                let Some(f_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                let f_def = func.values[f_res];
+                if f_def.carrier != Carrier::Baseline
+                    || self.table.crosses_transparent_union(f_def.ty)
+                {
+                    return UseAuditStep::Reject;
+                }
+                if self.table.is_indirect(f_def.ty) || self.table.needs_clone(f_def.ty) {
+                    if indirect_deref_needs_clone(self.table, f_def).is_some() {
+                        UseAuditStep::Push(f_res, TrackKind::InteriorObj)
+                    } else {
+                        UseAuditStep::Reject
+                    }
+                } else {
+                    UseAuditStep::Leaf
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(rv),
+                path,
+                mutable: false,
+            } if *rv == u && !path_uses_val(path, u) => {
+                let Some(r_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                if func.values[r_res].carrier == Carrier::Baseline {
+                    UseAuditStep::Push(r_res, TrackKind::InteriorRef)
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::NativeMap(nm) => match &nm.action {
+                NativeMapAction::Has { key, .. } if key.preserve_orig() != Some(u) => {
+                    UseAuditStep::Leaf
+                }
+                NativeMapAction::Probe { map, key }
+                    if *map != u && key.preserve_orig() != Some(u) =>
+                {
+                    UseAuditStep::Leaf
+                }
+                _ => UseAuditStep::Reject,
+            },
+            _ => UseAuditStep::Reject,
+        }
+    }
+
+    fn classify_interior_ref_use(&self, func: &Func, op: &Op, u: ValueId) -> UseAuditStep {
+        use mires_jir_ssa::repr::{NativeMapAction, NativeRcAction, NativeVecAction, SoaVecAction};
+
+        match &op.kind {
+            OpKind::Drop {
+                root: Root::Value(rv),
+                path,
+                glue: DropGlue::None,
+            } if *rv == u && !path_uses_val(path, u) => UseAuditStep::Leaf,
+            OpKind::Copy(src) | OpKind::Move(src) if *src == u => {
+                let Some(r_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                if func.values[r_res].carrier == Carrier::Baseline {
+                    UseAuditStep::Push(r_res, TrackKind::InteriorRef)
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(rv),
+                path,
+                mutable: false,
+            } if *rv == u && !path_uses_val(path, u) => {
+                let Some(r_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                if func.values[r_res].carrier == Carrier::Baseline {
+                    UseAuditStep::Push(r_res, TrackKind::InteriorRef)
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::Cast {
+                kind,
+                v: src,
+                from,
+                to,
+            } if *src == u => {
+                let safe_shared_cast = (*kind == CastKind::Subtype
+                    && shared_ref_pointee_unpeeled(self.table, *from).is_some()
+                    && shared_ref_pointee_unpeeled(self.table, *to).is_some())
+                    || (*kind == CastKind::PointerCoercion
+                        && is_shared_array_to_slice_coercion(self.table, *from, *to))
+                    || (is_pure_str_to_bytes_cast(self.table, *kind, *from, *to)
+                        && shared_ref_pointee_unpeeled(self.table, *to).is_some());
+                if !safe_shared_cast {
+                    return UseAuditStep::Reject;
+                }
+                let Some(r_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                if func.values[r_res].carrier == Carrier::Baseline {
+                    UseAuditStep::Push(r_res, TrackKind::InteriorRef)
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::Deref(ptr) if *ptr == u => {
+                let Some(d_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                let d_def = func.values[d_res];
+                if d_def.carrier != Carrier::Baseline
+                    || self.table.crosses_transparent_union(d_def.ty)
+                {
+                    return UseAuditStep::Reject;
+                }
+                if self.table.is_indirect(d_def.ty) || self.table.needs_clone(d_def.ty) {
+                    if indirect_deref_needs_clone(self.table, d_def).is_some() {
+                        UseAuditStep::Push(d_res, TrackKind::InteriorObj)
+                    } else {
+                        UseAuditStep::Reject
+                    }
+                } else {
+                    UseAuditStep::Leaf
+                }
+            }
+            OpKind::Unary {
+                op: crate::jir::semantic::UnaryOp::PtrMetadata,
+                v: src,
+                ..
+            } if *src == u => {
+                if op.result.is_none_or(|r| {
+                    func.values[r].carrier == Carrier::Baseline
+                        && is_pure_non_ptr_scalar_ty(self.table, func.values[r].ty)
+                }) {
+                    UseAuditStep::Leaf
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::Binary {
+                op:
+                    BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Cmp,
+                ..
+            } => {
+                if op.result.is_none_or(|r| {
+                    func.values[r].carrier == Carrier::Baseline
+                        && is_pure_non_ptr_scalar_ty(self.table, func.values[r].ty)
+                }) {
+                    UseAuditStep::Leaf
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::NativeMap(nm) => match &nm.action {
+                NativeMapAction::Has { key, .. } if key.preserve_orig() != Some(u) => {
+                    UseAuditStep::Leaf
+                }
+                NativeMapAction::Len { .. } | NativeMapAction::IsEmpty { .. } => UseAuditStep::Leaf,
+                NativeMapAction::Probe { map, key }
+                    if *map != u && key.preserve_orig() != Some(u) =>
+                {
+                    UseAuditStep::Leaf
+                }
+                _ => UseAuditStep::Reject,
+            },
+            OpKind::NativeVec(nv) => match nv.action {
+                NativeVecAction::Len { .. }
+                | NativeVecAction::IsEmpty { .. }
+                | NativeVecAction::Capacity { .. } => UseAuditStep::Leaf,
+                NativeVecAction::AsSlice { vec } if vec == u => match op.result {
+                    None => UseAuditStep::Leaf,
+                    Some(r) if func.values[r].carrier == Carrier::Baseline => {
+                        UseAuditStep::Push(r, TrackKind::InteriorRef)
+                    }
+                    Some(_) => UseAuditStep::Reject,
+                },
+                _ => UseAuditStep::Reject,
+            },
+            OpKind::SoaVec(soa) => match soa.action {
+                SoaVecAction::Capacity { .. } => UseAuditStep::Leaf,
+                SoaVecAction::AsSlice { vec } if vec == u => match op.result {
+                    None => UseAuditStep::Leaf,
+                    Some(r) if func.values[r].carrier == Carrier::Baseline => {
+                        UseAuditStep::Push(r, TrackKind::InteriorRef)
+                    }
+                    Some(_) => UseAuditStep::Reject,
+                },
+                _ => UseAuditStep::Reject,
+            },
+            OpKind::NativeRc(rc) => match rc.action {
+                NativeRcAction::PtrEq { .. } | NativeRcAction::WeakPtrEq { .. } => {
+                    UseAuditStep::Leaf
+                }
+                NativeRcAction::Deref { recv } if recv == u => match op.result {
+                    None => UseAuditStep::Leaf,
+                    Some(r) if func.values[r].carrier == Carrier::Baseline => {
+                        UseAuditStep::Push(r, TrackKind::InteriorRef)
+                    }
+                    Some(_) => UseAuditStep::Reject,
+                },
+                _ => UseAuditStep::Reject,
+            },
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } => {
+                if may_mutate_memory(op, func, self.table, self.interns, self.effects) {
+                    return UseAuditStep::Reject;
+                }
+                let Some(c_res) = op.result else {
+                    return UseAuditStep::Leaf;
+                };
+                if func.values[c_res].carrier != Carrier::Baseline {
+                    return UseAuditStep::Reject;
+                }
+                let is_shared_view_call = matches!(
+                    callee,
+                    RCallee::Direct { .. } | RCallee::Runtime { .. } | RCallee::Nop
+                ) && matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::StringAsStr
+                            | StandardOperation::NativeStrAsStr
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::RcDeref
+                            | StandardOperation::NativeRcDeref
+                    )
+                ) && args.len() == 1
+                    && args[0] == u;
+                if is_shared_view_call {
+                    UseAuditStep::Push(c_res, TrackKind::InteriorRef)
+                } else if is_pure_non_ptr_scalar_ty(self.table, func.values[c_res].ty) {
+                    UseAuditStep::Leaf
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            OpKind::Intrinsic { .. } => {
+                if !may_mutate_memory(op, func, self.table, self.interns, self.effects)
+                    && op.result.is_none_or(|r| {
+                        func.values[r].carrier == Carrier::Baseline
+                            && is_pure_non_ptr_scalar_ty(self.table, func.values[r].ty)
+                    })
+                {
+                    UseAuditStep::Leaf
+                } else {
+                    UseAuditStep::Reject
+                }
+            }
+            _ => UseAuditStep::Reject,
+        }
+    }
+
+    /// Audits an indirect `OpKind::Deref(ptr)` result `v` at its definition block `def_bb` by
+    /// iteratively walking every use of `v` and every transitive interior sub-object or immutable
+    /// borrow derived from `v`. Fails closed on any mutation, move, escape, terminator/invoke use,
+    /// or worklist overflow.
+    fn audit_indirect_deref(
+        &self,
+        func: &Func,
+        v: ValueId,
+        def_bb: RBlockId,
+    ) -> IndirectDerefAudit {
+        let Some(use_index) = self.indirect_uses.as_ref() else {
+            return IndirectDerefAudit::Unused;
+        };
+        let root_uses = &use_index.uses[v];
+        let has_real_use = root_uses.iter().any(|&loc| match loc {
+            IndirectUseLoc::TermOrInvoke => true,
+            IndirectUseLoc::PlainOp { bb, idx } => !matches!(
+                func.blocks[bb].plain_ops[idx as usize].kind,
+                OpKind::Drop {
+                    root: Root::Value(rv),
+                    glue: DropGlue::None,
+                    ..
+                } if rv == v
+            ),
+        });
+        if !has_real_use {
+            return IndirectDerefAudit::Unused;
+        }
+        if (self.val_flags[v] & (FLAG_WRITTEN | FLAG_MOVED)) != 0 {
+            return IndirectDerefAudit::Escaping;
+        }
+
+        let mut visited: BTreeMap<ValueId, TrackKind> = BTreeMap::new();
+        visited.insert(v, TrackKind::InteriorObj);
+        let mut work: Vec<(ValueId, TrackKind)> = vec![(v, TrackKind::InteriorObj)];
+        let mut all_uses_in_def_block = true;
+        let mut max_use_idx_in_def_block = 0u32;
+        let mut interior_objs: Vec<ValueId> = Vec::new();
+
+        while let Some((u, kind)) = work.pop() {
+            match kind {
+                TrackKind::InteriorObj => {
+                    if (self.val_flags[u] & (FLAG_WRITTEN | FLAG_MOVED)) != 0 {
+                        return IndirectDerefAudit::Escaping;
+                    }
+                    interior_objs.push(u);
+                }
+                TrackKind::InteriorRef => {
+                    if (self.val_flags[u] & FLAG_WRITTEN) != 0 {
+                        return IndirectDerefAudit::Escaping;
+                    }
+                }
+            }
+            for &loc in &use_index.uses[u] {
+                let IndirectUseLoc::PlainOp { bb, idx } = loc else {
+                    return IndirectDerefAudit::Escaping;
+                };
+                if bb != def_bb {
+                    all_uses_in_def_block = false;
+                } else if idx > max_use_idx_in_def_block {
+                    max_use_idx_in_def_block = idx;
+                }
+                let op = &func.blocks[bb].plain_ops[idx as usize];
+                let step = match kind {
+                    TrackKind::InteriorObj => self.classify_interior_obj_use(func, op, u),
+                    TrackKind::InteriorRef => self.classify_interior_ref_use(func, op, u),
+                };
+                match step {
+                    UseAuditStep::Leaf => {}
+                    UseAuditStep::Push(next_val, next_kind) => {
+                        if let Some(&prev_kind) = visited.get(&next_val) {
+                            if prev_kind != next_kind {
+                                return IndirectDerefAudit::Escaping;
+                            }
+                        } else {
+                            if visited.len() >= MAX_INDIRECT_AUDIT_VALUES {
+                                return IndirectDerefAudit::Escaping;
+                            }
+                            visited.insert(next_val, next_kind);
+                            work.push((next_val, next_kind));
+                        }
+                    }
+                    UseAuditStep::Reject => return IndirectDerefAudit::Escaping,
+                }
+            }
+        }
+
+        IndirectDerefAudit::ReadOnly {
+            all_uses_in_def_block,
+            max_use_idx_in_def_block,
+            interior_objs,
+        }
+    }
+
+    /// Attempts to forward an indirect `OpKind::Deref(ptr)` result `res` to a dominating strictly
+    /// read-only `target` under Case 1 (both read-only) or Case 2 (dead read-only `target` hand-off
+    /// to a single surviving `res`).
+    fn try_forward_indirect_deref(
+        &mut self,
+        func: &Func,
+        site: (RBlockId, usize),
+        res: ValueId,
+        target: ValueId,
+        needs_clone: bool,
+        res_is_readonly: bool,
+    ) -> bool {
+        let (bb, idx) = site;
+        if self.shadow_vals.contains(&target)
+            || func.values[target].ty != func.values[res].ty
+            || func.values[target].carrier != Carrier::Baseline
+        {
+            return false;
+        }
+        let reuse_state = self.indirect_deref_reuse.get(&target).copied();
+        if reuse_state == Some(IndirectReuseState::HandedOff) {
+            return false;
+        }
+        let Some(rec) = self.indirect_deref_info.get(&target) else {
+            return false;
+        };
+        if rec
+            .interior_objs
+            .iter()
+            .any(|o| self.handed_off_indirect_objects.contains(o))
+        {
+            return false;
+        }
+
+        // Case 1: both `target` and `res` are strictly read-only and non-escaping. Safe even when
+        // `needs_clone == true` and across dominated blocks/merges.
+        if res_is_readonly {
+            self.indirect_deref_reuse
+                .insert(target, IndirectReuseState::SharedReadOnly);
+            self.record_subst(func, res, target);
+            return true;
+        }
+
+        // Case 2: dead read-only `target` handed off once to a single surviving `res`.
+        // Requires:
+        // - `target` has never been shared (Case 1) or handed off (Case 2), and no interior enum
+        //   field of `target` was shared via `LoadKey::IndirectObjectField`.
+        // - `rec.merge_epoch == self.merge_epoch` (single-predecessor chain from `def_bb` to `bb`,
+        //   proving `bb` executes at most once per dynamic execution of `target`).
+        // - `!needs_clone || rec.def_bb == bb` (never hoist a `needs_clone` deref hand-off across a
+        //   conditional branch).
+        // - Every use of `target` and all of its transitive interior sub-objects / immutable
+        //   borrows resides strictly inside `rec.def_bb` (and strictly before `idx` if same block).
+        let can_handoff = reuse_state.is_none()
+            && !rec
+                .interior_objs
+                .iter()
+                .any(|o| self.shared_indirect_objects.contains(o))
+            && rec.merge_epoch == self.merge_epoch
+            && (!needs_clone || rec.def_bb == bb)
+            && rec.all_uses_in_def_block
+            && (rec.def_bb != bb || (rec.max_use_idx_in_def_block as usize) < idx);
+        if !can_handoff {
+            return false;
+        }
+
+        self.indirect_deref_reuse
+            .insert(target, IndirectReuseState::HandedOff);
+        for &obj in &rec.interior_objs {
+            self.handed_off_indirect_objects.insert(obj);
+        }
+        // `target` now inherits all mutations/writes/moves/escapes of `res`; keep `val_flags`
+        // conservative and evict `target` from snapshot/borrow caches.
+        self.val_flags[target] |= self.val_flags[res] | FLAG_EXCLUDED | FLAG_MUTATED;
+        self.deref_alias.retain(|&k, _| k != target);
+        self.thin_borrows
+            .retain(|(root, _), _| *root != PlaceRoot::Value(target));
+        self.record_subst(func, res, target);
+        true
+    }
+
+    fn try_cse_indirect_deref_op(
+        &mut self,
+        func: &Func,
+        bb: RBlockId,
+        idx: usize,
+        ptr: ValueId,
+        res: ValueId,
+        res_def: ValueDef,
+    ) -> bool {
+        let Some(needs_clone) = indirect_deref_needs_clone(self.table, res_def) else {
+            return false;
+        };
+        if self.table.crosses_transparent_union(func.values[ptr].ty) {
+            return false;
+        }
+        let base_key = self.deref_load_key(func, ptr, res_def.ty);
+        let alias_key = self
+            .alias_place_load_key(func, &base_key)
+            .and_then(to_indirect_deref_load_key);
+        let Some(key) = to_indirect_deref_load_key(base_key) else {
+            return false;
+        };
+
+        let res_audit = self.audit_indirect_deref(func, res, bb);
+        if matches!(res_audit, IndirectDerefAudit::Unused) {
+            return false;
+        }
+        let res_is_readonly = matches!(res_audit, IndirectDerefAudit::ReadOnly { .. });
+
+        if let Some(existing) = self.lookup_load_with_alias(&key, alias_key.as_ref()) {
+            let target = self.resolve_subst(existing);
+            if target != res
+                && self.try_forward_indirect_deref(
+                    func,
+                    (bb, idx),
+                    res,
+                    target,
+                    needs_clone,
+                    res_is_readonly,
+                )
+            {
+                return true;
+            }
+        }
+
+        if let IndirectDerefAudit::ReadOnly {
+            all_uses_in_def_block,
+            max_use_idx_in_def_block,
+            interior_objs,
+        } = res_audit
+        {
+            self.indirect_deref_info.insert(
+                res,
+                IndirectDerefRecord {
+                    def_bb: bb,
+                    merge_epoch: self.merge_epoch,
+                    all_uses_in_def_block,
+                    max_use_idx_in_def_block,
+                    interior_objs,
+                },
+            );
+            self.loads.insert(key, res);
+            if let Some(ak) = alias_key {
+                self.loads.insert(ak, res);
+            }
+        }
+        false
+    }
+
     pub(super) fn analyze_deref_op(
         &mut self,
         func: &mut FuncMut<'_>,
@@ -2869,7 +3537,7 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) {
         let mut forwarded = false;
-        let mut kept_shadow_read = false;
+        let mut elim_read_in_place = false;
         if let Some(res) = op_result {
             let res_def = func.values[res];
             if !self.is_mutated(res) && is_cse_result_ty(self.table, res_def) {
@@ -2877,14 +3545,17 @@ impl GvnState<'_> {
                 let alias_key = self.alias_place_load_key(func, &key);
                 if let Some(existing) = self.lookup_load_with_alias(&key, alias_key.as_ref()) {
                     let target = self.resolve_subst(existing);
-                    kept_shadow_read = self.forward_scalar_load(func, bb, idx, res, target);
+                    let kept_shadow_read = self.forward_scalar_load(func, bb, idx, res, target);
                     forwarded = true;
+                    elim_read_in_place = !kept_shadow_read;
                 } else if self.can_share_val(func, res) {
                     self.loads.insert(key, res);
                     if let Some(ak) = alias_key {
                         self.loads.insert(ak, res);
                     }
                 }
+            } else if self.indirect_uses.is_some() {
+                forwarded = self.try_cse_indirect_deref_op(func, bb, idx, ptr, res, res_def);
             }
             if !forwarded && res_def.carrier == Carrier::Baseline && !self.is_written(res) {
                 if let Some(place) = self.resolve_safe_deref_place(func, ptr) {
@@ -2892,7 +3563,7 @@ impl GvnState<'_> {
                 }
             }
         }
-        if !forwarded || kept_shadow_read {
+        if !elim_read_in_place {
             self.flush_pending_dead_stores_on_deref(func, ptr, pending_dead_stores);
         }
     }

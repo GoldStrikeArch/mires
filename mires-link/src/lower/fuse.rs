@@ -960,41 +960,25 @@ impl SliceCarrierPolicy {
     }
 }
 
-/// Presence of whole-program indirect-aggregate layout plans (`SoaPlan`, `PodFlatPlan`) that can
-/// lower pointers to indirect structs/tuples into non-plain-2-lane carriers (`SoaElem`,
-/// `WindowSlot`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum IndirectSlotSpecial {
-    #[default]
-    None,
-    Active,
-}
-
-/// Presence of whole-program fixed-array layout plans (`FlatFieldsPlan`, `FlatI64ArrayPlan`) that
-/// can lower fixed-array element views into non-slot or field-keyed carriers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ArraySlotSpecial {
-    #[default]
-    None,
-    Active,
-}
-
 /// Controls whether [`Plan::physical_slots`] expands beyond `PtrToPtr` casts of loop-carried
-/// physical slices to plain 2-lane World-1 `PointerForm::Slot` offsets, indexed views, and
-/// loop-carried pointer parameters.
+/// physical slices to plain 2-lane World-1 `PointerForm::Slot` offsets, indexed views,
+/// plain field/cell views, and loop-carried / `Option<&T>` pointer parameters.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum SlotScalarPolicy<'a> {
     /// Only admit same-element `PtrToPtr` casts from a `physical_slice` (conservative default
     /// for standalone `plan`/`plan_raw` callers without whole-program plans, and whenever World-2
-    /// linear pointers are active).
+    /// linear pointers are active without a resolved per-function [`FnPtrWorld`]).
     #[default]
     SliceCastOnly,
     /// Expand 2-lane `physical_slots` for plain World-1 non-scaled slots.
     Expanded {
         byte_views: crate::analysis::byte_views::ByteViewPlan,
-        indirect_special: IndirectSlotSpecial,
-        array_special: ArraySlotSpecial,
+        soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+        pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+        flat_fields: Option<&'a crate::plan::flat_fields::FlatFieldsPlan>,
+        flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
         heap: Option<&'a crate::analysis::heap::HeapPlan>,
+        ptr_world: Option<&'a crate::analysis::ptr_world::FnPtrWorld>,
     },
 }
 
@@ -1008,35 +992,30 @@ pub struct FusePolicy<'a> {
 
 impl<'a> FusePolicy<'a> {
     #[must_use]
-    pub fn from_input(input: &super::LowerInput<'a>) -> Self {
+    pub fn from_input<'b>(
+        input: &super::LowerInput<'b>,
+        fn_ptr_world: Option<&'a crate::analysis::ptr_world::FnPtrWorld>,
+    ) -> Self
+    where
+        'b: 'a,
+    {
         let world2_active = input.plans.heap.world2_mode()
             != crate::analysis::heap::World2Mode::Off
             || input
                 .plans
                 .ptr_world()
                 .is_some_and(|pw| pw.any_world2_linear);
-        let slot_policy = if world2_active {
+        let slot_policy = if world2_active && fn_ptr_world.is_none() {
             SlotScalarPolicy::SliceCastOnly
         } else {
-            let indirect_special = if input.plans.soa.is_some_and(|p| !p.is_empty())
-                || input.plans.pod_flat.is_some_and(|p| !p.is_empty())
-            {
-                IndirectSlotSpecial::Active
-            } else {
-                IndirectSlotSpecial::None
-            };
-            let array_special = if input.plans.flat_fields.is_some_and(|p| !p.is_empty())
-                || input.plans.flat_i64_array.is_some_and(|p| !p.is_empty())
-            {
-                ArraySlotSpecial::Active
-            } else {
-                ArraySlotSpecial::None
-            };
             SlotScalarPolicy::Expanded {
                 byte_views: input.plans.byte_views,
-                indirect_special,
-                array_special,
+                soa: input.plans.soa,
+                pod_flat: input.plans.pod_flat,
+                flat_fields: input.plans.flat_fields,
+                flat_i64_array: input.plans.flat_i64_array,
                 heap: Some(input.plans.heap),
+                ptr_world: if world2_active { fn_ptr_world } else { None },
             }
         };
         Self {
@@ -1045,6 +1024,57 @@ impl<'a> FusePolicy<'a> {
             slot_policy,
         }
     }
+}
+
+/// Provenance classification for a plain 2-lane World-1 `PointerForm::Slot` candidate.
+///
+/// Ordered `None < FieldOrCell < Numeric`:
+/// - `Numeric`: guaranteed to hold a numeric-offset `{ $b: buf, $o: number }` slot safe for
+///   `BinaryOp::Offset`, `Deref`, `StoreThrough`, `Copy`/`Move`, `Cast(Subtype | PtrToPtr)`,
+///   `BorrowView`/`RawView([Proj::Deref, ..])`, and no-op `Drop`.
+/// - `FieldOrCell`: guaranteed to hold a plain non-offset 2-property `{ $b: obj, $o: key }` or
+///   `{ $b: cell, $o: 0 }` slot (never a prefix/window/union/SoA/PodFlat/FlatFields/transparent/
+///   `__proto__` slot). Strictly forbids `BinaryOp::Offset` and `Cast(PtrToPtr)` so string-keyed
+///   slots never reach numeric pointer arithmetic or drop field address metadata (`$bo`/`$ps`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SlotProvenance {
+    #[default]
+    None,
+    FieldOrCell,
+    Numeric,
+}
+
+impl SlotProvenance {
+    #[inline]
+    const fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn is_numeric(self) -> bool {
+        matches!(self, Self::Numeric)
+    }
+
+    #[inline]
+    const fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Numeric, Self::Numeric) => Self::Numeric,
+            (Self::FieldOrCell | Self::Numeric, Self::FieldOrCell)
+            | (Self::FieldOrCell, Self::Numeric) => Self::FieldOrCell,
+            (Self::None, _) | (_, Self::None) => Self::None,
+        }
+    }
+}
+
+/// Structural classification of an op defining a plain 2-lane slot candidate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlainSlotOp {
+    None,
+    SeedNumeric,
+    SeedFieldOrCell,
+    Propagate(ValueId),
+    RequireNumeric(ValueId),
+    OffsetFrom(ValueId),
 }
 
 /// Reusable stamp-indexed memo table for undecided `bound`/`value_bound` commutativity queries
@@ -1501,6 +1531,16 @@ impl<'a> Inliner<'a> {
                 if !same_elem_slice_to_slot(self.table, *from, *to) {
                     continue;
                 }
+                if let SlotScalarPolicy::Expanded {
+                    ptr_world: Some(pw),
+                    ..
+                } = self.policy.slot_policy
+                {
+                    let world = pw.summary_of(result).world;
+                    if world.is_world2_linear() || world.needs_w2_guard() {
+                        continue;
+                    }
+                }
                 let uses = self.scan.uses[result.0 as usize].as_slice();
                 let legal_uses = !uses.is_empty()
                     && uses.iter().all(|use_| {
@@ -1508,7 +1548,13 @@ impl<'a> Inliner<'a> {
                             .op_index()
                             .and_then(|pos| func.blocks[use_.block].op(pos))
                             .is_some_and(|user| {
-                                slot_use_allowed(&user.kind, result, user.result, &[], self.table)
+                                self.slot_use_allowed(
+                                    &user.kind,
+                                    result,
+                                    user.result,
+                                    SlotProvenance::Numeric,
+                                    &[],
+                                )
                             })
                     });
                 if legal_uses {
@@ -1554,8 +1600,9 @@ impl<'a> Inliner<'a> {
     fn is_plain_physical_slot_ty(&self, ty: TypeId, has_i64_array: bool) -> bool {
         let SlotScalarPolicy::Expanded {
             byte_views,
-            indirect_special,
-            array_special,
+            soa,
+            pod_flat,
+            flat_i64_array,
             ..
         } = self.policy.slot_policy
         else {
@@ -1587,7 +1634,8 @@ impl<'a> Inliner<'a> {
             return false;
         }
         if desc.js.is_indirect
-            && (indirect_special == IndirectSlotSpecial::Active
+            && (soa.is_some_and(|p| p.get(self.table, pt_peeled).is_some())
+                || pod_flat.is_some_and(|p| p.get(self.table, pt_peeled).is_some())
                 || self.table.crosses_transparent_union(pt))
         {
             return false;
@@ -1601,7 +1649,7 @@ impl<'a> Inliner<'a> {
         {
             return false;
         }
-        if (has_i64_array || array_special == ArraySlotSpecial::Active)
+        if (has_i64_array || flat_i64_array.is_some_and(|p| !p.is_empty()))
             && matches!(
                 desc.kind,
                 TypeKind::Integer {
@@ -1617,6 +1665,15 @@ impl<'a> Inliner<'a> {
 
     #[inline]
     fn is_plain_physical_slot_candidate(&self, v: ValueId, has_i64_array: bool) -> bool {
+        let SlotScalarPolicy::Expanded { ptr_world, .. } = self.policy.slot_policy else {
+            return false;
+        };
+        if let Some(pw) = ptr_world {
+            let world = pw.summary_of(v).world;
+            if world.is_world2_linear() || world.needs_w2_guard() {
+                return false;
+            }
+        }
         let func = self.scan.func;
         func.values[v].carrier == Carrier::Baseline
             && !self.physical_slices.contains(&v)
@@ -1658,7 +1715,7 @@ impl<'a> Inliner<'a> {
     /// True iff `ty` (peeled) is a non-empty, non-ZST, non-W64, non-`FlatFields`, non-UTF16-bare
     /// fixed-size array `[T; N]` that always lowers to a plain JS Array / TypedArray buffer.
     fn is_plain_array_ty(&self, ty: TypeId) -> bool {
-        let SlotScalarPolicy::Expanded { array_special, .. } = self.policy.slot_policy else {
+        let SlotScalarPolicy::Expanded { flat_fields, .. } = self.policy.slot_policy else {
             return false;
         };
         let peeled = self.table.peeled(ty);
@@ -1674,11 +1731,12 @@ impl<'a> Inliner<'a> {
                 ..
             })
         );
+        let is_flat_small_array = flat_fields.is_some_and(|p| !p.is_empty())
+            && *length <= crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64;
         *length > 0
             && !self.table.is_zst(*element)
             && !is_w64
-            && (array_special == ArraySlotSpecial::None
-                || *length > crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64)
+            && !is_flat_small_array
             && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
                 && crate::analysis::utf16_str::is_u16_ty(self.table, *element))
     }
@@ -1996,12 +2054,20 @@ impl<'a> Inliner<'a> {
     fn is_plain_indexed_view(&self, root: Root, path: &[Proj], result: ValueId) -> bool {
         let SlotScalarPolicy::Expanded {
             byte_views,
-            array_special,
+            soa,
+            flat_fields,
+            ptr_world,
             ..
         } = self.policy.slot_policy
         else {
             return false;
         };
+        if let (Some(pw), Root::Value(v)) = (ptr_world, root) {
+            let world = pw.summary_of(v).world;
+            if world.is_world2_linear() || world.needs_w2_guard() {
+                return false;
+            }
+        }
         if path.is_empty()
             || !matches!(
                 path.last(),
@@ -2017,7 +2083,11 @@ impl<'a> Inliner<'a> {
             return false;
         };
         for step in &path[..path.len() - 1] {
-            if self.is_union_ty(cur_ty) {
+            if self.is_union_ty(cur_ty)
+                || soa.is_some_and(|p| {
+                    p.get(self.table, cur_ty).is_some() || p.contains_sub_agg(self.table, cur_ty)
+                })
+            {
                 return false;
             }
             let peeled = self.table.peeled(cur_ty);
@@ -2069,12 +2139,13 @@ impl<'a> Inliner<'a> {
                         ..
                     })
                 );
+                let is_flat_small_array = flat_fields.is_some_and(|p| !p.is_empty())
+                    && *length <= crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64;
                 *length > 0
                     && !self.table.is_zst(*element)
                     && elem_peeled == res_pt_peeled
                     && !is_w64
-                    && (array_special == ArraySlotSpecial::None
-                        || *length > crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64)
+                    && !is_flat_small_array
                     && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
                         && crate::analysis::utf16_str::is_u16_ty(self.table, *element))
             }
@@ -2082,7 +2153,263 @@ impl<'a> Inliner<'a> {
         }
     }
 
-    fn is_structurally_plain_slot_op(&self, op: &Op, result: ValueId) -> bool {
+    /// True iff an empty-path `BorrowView`/`RawView` of `root` targets a boxed direct-scalar
+    /// `Root::Cell(c)` that statically lowers to `{ $b: cell, $o: 0 }`.
+    fn is_plain_boxed_cell_view(&self, root: Root, result: ValueId) -> bool {
+        let SlotScalarPolicy::Expanded {
+            soa,
+            pod_flat,
+            flat_fields,
+            flat_i64_array,
+            ..
+        } = self.policy.slot_policy
+        else {
+            return false;
+        };
+        let Root::Cell(cell_id) = root else {
+            return false;
+        };
+        let Some(cell) = self.scan.func.cells.get(cell_id) else {
+            return false;
+        };
+        let Some(res_pt) = self.table.pointee(self.scan.func.values[result].ty) else {
+            return false;
+        };
+        let res_pt_peeled = self.table.peeled(res_pt);
+        cell.boxed
+            && !self.table.is_indirect(res_pt)
+            && !self.table.is_indirect(res_pt_peeled)
+            && !self.table.is_indirect(cell.ty)
+            && !self.table.is_zst(cell.ty)
+            && !self.is_union_ty(cell.ty)
+            && !self.table.crosses_transparent_union(cell.ty)
+            && !self.is_union_ty(res_pt)
+            && !self.table.crosses_transparent_union(res_pt)
+            && self.table.peeled(cell.ty) == res_pt_peeled
+            && !soa.is_some_and(|p| p.get(self.table, cell.ty).is_some())
+            && !pod_flat.is_some_and(|p| p.get(self.table, cell.ty).is_some())
+            && !flat_fields.is_some_and(|p| p.get(self.table, cell.ty).is_some())
+            && !flat_i64_array.is_some_and(|p| p.contains(self.table, cell.ty))
+    }
+
+    /// True iff a `BorrowView` ending in a non-transparent, non-`"__proto__"` `Proj::Field`
+    /// statically lowers to a plain 2-property `{ $b: obj, $o: key }` slot (never a prefix slot,
+    /// window slot, union, `SoaPlan`, `PodFlatPlan`, `FlatFieldsPlan`, `FlatI64ArrayPlan`,
+    /// `split_i64_fields`, `smi_u32_fields`, `bare_arr_vec`, `TaggedInt`, transparent field, or
+    /// `"__proto__"`).
+    fn is_plain_field_borrow_view(&self, root: Root, path: &[Proj], result: ValueId) -> bool {
+        let SlotScalarPolicy::Expanded {
+            byte_views,
+            soa,
+            pod_flat,
+            flat_fields,
+            flat_i64_array,
+            heap,
+            ptr_world,
+        } = self.policy.slot_policy
+        else {
+            return false;
+        };
+        if !matches!(path.last(), Some(Proj::Field { .. })) {
+            return false;
+        }
+        if let Root::Value(v) = root {
+            if self.scan.func.values[v].carrier != Carrier::Baseline {
+                return false;
+            }
+            if let Some(pw) = ptr_world {
+                let world = pw.summary_of(v).world;
+                if world.is_world2_linear() || world.needs_w2_guard() {
+                    return false;
+                }
+            }
+        }
+        let Some(res_pt) = self.table.pointee(self.scan.func.values[result].ty) else {
+            return false;
+        };
+        let res_pt_peeled = self.table.peeled(res_pt);
+        if self.table.is_indirect(res_pt)
+            || self.table.is_indirect(res_pt_peeled)
+            || self.is_union_ty(res_pt)
+            || self.table.crosses_transparent_union(res_pt)
+        {
+            return false;
+        }
+        let Some(mut cur_ty) = self.scan.func.root_ty(root) else {
+            return false;
+        };
+        let is_special_ty = |ty: TypeId| {
+            self.is_union_ty(ty)
+                || self.table.crosses_transparent_union(ty)
+                || soa.is_some_and(|p| {
+                    p.get(self.table, ty).is_some() || p.contains_sub_agg(self.table, ty)
+                })
+                || pod_flat.is_some_and(|p| p.get(self.table, ty).is_some())
+                || flat_fields.is_some_and(|p| p.get(self.table, ty).is_some())
+                || flat_i64_array.is_some_and(|p| p.contains(self.table, ty))
+        };
+        let mut variant: Option<u32> = None;
+        for (idx, step) in path.iter().enumerate() {
+            let is_last = idx + 1 == path.len();
+            if is_special_ty(cur_ty) {
+                return false;
+            }
+            let peeled = self.table.peeled(cur_ty);
+            match *step {
+                Proj::Deref => {
+                    if is_last {
+                        return false;
+                    }
+                    let Some(pt) = self.table.pointee(cur_ty) else {
+                        return false;
+                    };
+                    let pt_peeled = self.table.peeled(pt);
+                    if self.table.is_zst(pt)
+                        || self.table.unsized_tail(pt_peeled).is_some()
+                        || matches!(
+                            self.table.get(pt_peeled).map(|d| &d.kind),
+                            Some(TypeKind::Str | TypeKind::Dynamic { .. })
+                        )
+                    {
+                        return false;
+                    }
+                    if let Some(TypeKind::Slice(elem)) = self.table.get(pt_peeled).map(|d| &d.kind)
+                    {
+                        let slice_plain = byte_views.elide_scale_scalar()
+                            || (idx == 0
+                                && matches!(root, Root::Value(s) if self.is_proven_safe_slice(s)));
+                        if !slice_plain
+                            || self.table.is_zst(*elem)
+                            || (self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
+                                && crate::analysis::utf16_str::is_u16_ty(self.table, *elem))
+                        {
+                            return false;
+                        }
+                    }
+                    cur_ty = pt;
+                    variant = None;
+                }
+                Proj::Downcast { variant: v } => {
+                    if is_last
+                        || matches!(self.table.enum_repr(peeled), Some(EnumRepr::Specialized(_)))
+                    {
+                        return false;
+                    }
+                    variant = Some(v);
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    if is_last {
+                        return false;
+                    }
+                    match self.table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(elem)) => {
+                            if self.table.is_zst(*elem)
+                                || (self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
+                                    && crate::analysis::utf16_str::is_u16_ty(self.table, *elem))
+                            {
+                                return false;
+                            }
+                            cur_ty = *elem;
+                        }
+                        Some(TypeKind::Array { element, length }) => {
+                            let is_flat_small_array = flat_fields.is_some_and(|p| !p.is_empty())
+                                && *length <= crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN as u64;
+                            if *length == 0
+                                || self.table.is_zst(*element)
+                                || is_flat_small_array
+                                || (self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
+                                    && crate::analysis::utf16_str::is_u16_ty(self.table, *element))
+                            {
+                                return false;
+                            }
+                            cur_ty = *element;
+                        }
+                        _ => return false,
+                    }
+                    variant = None;
+                }
+                Proj::Field { field, ty } => {
+                    let Some(parent_desc) = self.table.get(peeled) else {
+                        return false;
+                    };
+                    if parent_desc.candidate().is_special_repr()
+                        || parent_desc.candidate().is_rc_cell()
+                        || matches!(
+                            parent_desc.boundary_kind(),
+                            crate::jir::types::BoundaryKind::StdHashMap
+                                | crate::jir::types::BoundaryKind::StdHashSet
+                                | crate::jir::types::BoundaryKind::HostHashMap
+                        )
+                    {
+                        return false;
+                    }
+                    if variant.is_none()
+                        && heap.is_some_and(|h| {
+                            h.is_bare_arr_vec(self.table, peeled)
+                                || h.split_i64_fields().contains(&(peeled, field))
+                                || h.smi_u32_fields().contains(&(peeled, field))
+                        })
+                    {
+                        return false;
+                    }
+                    let Some(fd) =
+                        self.table
+                            .field(cur_ty, variant.map(VariantIdx), FieldIdx(field))
+                    else {
+                        return false;
+                    };
+                    if self.table.is_zst(ty)
+                        || !self.table.get(ty).is_some_and(|d| d.layout.is_sized())
+                    {
+                        return false;
+                    }
+                    if is_last {
+                        if !self.table.is_indirect(peeled)
+                            || self.table.peeled(ty) != res_pt_peeled
+                            || is_special_ty(ty)
+                        {
+                            return false;
+                        }
+                        return match fd.key {
+                            FieldKey::Name(name_id) => self
+                                .interns
+                                .str(name_id)
+                                .is_some_and(|name| name != jsast::PROTO_KEY),
+                            FieldKey::Index(_) => true,
+                            FieldKey::Transparent => false,
+                        };
+                    }
+                    if matches!(fd.key, FieldKey::Transparent) {
+                        return false;
+                    }
+                    cur_ty = ty;
+                    variant = None;
+                }
+                Proj::Subslice { .. } => return false,
+            }
+        }
+        false
+    }
+
+    fn is_const_unit_val(&self, mut v: ValueId) -> bool {
+        let func = self.scan.func;
+        for _ in 0..4 {
+            if func.values[v].carrier != Carrier::Baseline {
+                return false;
+            }
+            let Some(Def::Op(blk, idx)) = self.scan.defs[v.0 as usize] else {
+                return false;
+            };
+            match func.blocks[blk].op(idx as usize).map(|o| &o.kind) {
+                Some(OpKind::Const(ConstTree::Unit)) => return true,
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn classify_plain_slot_op(&self, op: &Op, result: ValueId) -> PlainSlotOp {
         match &op.kind {
             OpKind::Cast {
                 kind: CastKind::PtrToPtr,
@@ -2091,18 +2418,30 @@ impl<'a> Inliner<'a> {
                 to,
             } => {
                 if same_elem_slice_to_slot(self.table, *from, *to) {
-                    self.is_proven_safe_slice(*src)
+                    if self.is_proven_safe_slice(*src) {
+                        PlainSlotOp::SeedNumeric
+                    } else {
+                        PlainSlotOp::None
+                    }
+                } else if same_plain_slot_pointee(self.table, *from, *to) {
+                    PlainSlotOp::RequireNumeric(*src)
                 } else {
-                    same_plain_slot_pointee(self.table, *from, *to)
+                    PlainSlotOp::None
                 }
             }
             OpKind::Cast {
                 kind: CastKind::Subtype,
+                v: src,
                 from,
                 to,
-                ..
-            } => same_plain_slot_pointee(self.table, *from, *to),
-            OpKind::Copy(_) | OpKind::Move(_) => true,
+            } => {
+                if same_plain_slot_pointee(self.table, *from, *to) {
+                    PlainSlotOp::Propagate(*src)
+                } else {
+                    PlainSlotOp::None
+                }
+            }
+            OpKind::Copy(src) | OpKind::Move(src) => PlainSlotOp::Propagate(*src),
             OpKind::Call {
                 semantic:
                     CallSemantic::Standard(
@@ -2110,7 +2449,13 @@ impl<'a> Inliner<'a> {
                     ),
                 args,
                 ..
-            } => self.is_active_native_vec_call(args),
+            } => {
+                if self.is_active_native_vec_call(args) {
+                    PlainSlotOp::SeedNumeric
+                } else {
+                    PlainSlotOp::None
+                }
+            }
             OpKind::NativeVec(nv)
                 if matches!(
                     nv.action,
@@ -2118,48 +2463,111 @@ impl<'a> Inliner<'a> {
                         | mires_jir_ssa::repr::NativeVecAction::AsMutPtr { .. }
                 ) =>
             {
-                !matches!(
+                if !matches!(
                     nv.meta.storage,
                     mires_jir_ssa::repr::NativeVecStorage::Zst
                         | mires_jir_ssa::repr::NativeVecStorage::Utf16Str
                 ) && !(self.policy.slice_policy == SliceCarrierPolicy::Utf16StrBare
                     && crate::analysis::utf16_str::is_u16_ty(self.table, nv.meta.elem_ty))
+                {
+                    PlainSlotOp::SeedNumeric
+                } else {
+                    PlainSlotOp::None
+                }
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if self.interns.str(*name) == Some("slice_get_unchecked") =>
+            {
+                let [slice, idx] = args.as_slice() else {
+                    return PlainSlotOp::None;
+                };
+                let slice_ok = self.is_proven_safe_slice(*slice)
+                    && self.scan.func.ty(*slice).is_some_and(|st| {
+                        same_elem_slice_to_slot(self.table, st, self.scan.func.values[result].ty)
+                    })
+                    && self
+                        .scan
+                        .func
+                        .ty(*idx)
+                        .is_some_and(|it| self.table.int_repr(it) == IntRepr::Number);
+                if slice_ok {
+                    PlainSlotOp::SeedNumeric
+                } else {
+                    PlainSlotOp::None
+                }
             }
             OpKind::Binary {
                 op: BinaryOp::Offset,
+                l,
                 r,
                 ..
-            } => self
-                .scan
-                .func
-                .ty(*r)
-                .is_some_and(|rt| self.table.int_repr(rt) == IntRepr::Number),
-            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
-                self.is_plain_indexed_view(*root, path, result)
+            } => {
+                if self
+                    .scan
+                    .func
+                    .ty(*r)
+                    .is_some_and(|rt| self.table.int_repr(rt) == IntRepr::Number)
+                {
+                    PlainSlotOp::OffsetFrom(*l)
+                } else {
+                    PlainSlotOp::None
+                }
             }
-            _ => false,
+            OpKind::BorrowView { root, path, .. } => {
+                if self.is_plain_indexed_view(*root, path, result) {
+                    PlainSlotOp::SeedNumeric
+                } else if path.is_empty() && self.is_plain_boxed_cell_view(*root, result) {
+                    PlainSlotOp::SeedFieldOrCell
+                } else if path.as_slice() == [Proj::Deref]
+                    && matches!(root, Root::Value(src) if self.scan.func.ty(*src).is_some_and(|st| {
+                        same_plain_slot_pointee(self.table, st, self.scan.func.values[result].ty)
+                    }))
+                {
+                    let Root::Value(src) = *root else {
+                        unreachable!("checked above");
+                    };
+                    PlainSlotOp::Propagate(src)
+                } else if self.is_plain_field_borrow_view(*root, path, result) {
+                    PlainSlotOp::SeedFieldOrCell
+                } else {
+                    PlainSlotOp::None
+                }
+            }
+            OpKind::RawView { root, path, .. } => {
+                if self.is_plain_indexed_view(*root, path, result) {
+                    PlainSlotOp::SeedNumeric
+                } else if path.is_empty() && self.is_plain_boxed_cell_view(*root, result) {
+                    PlainSlotOp::SeedFieldOrCell
+                } else {
+                    PlainSlotOp::None
+                }
+            }
+            _ => PlainSlotOp::None,
         }
     }
 
     /// Computes the greatest fixed point of values guaranteed on every reachable path from entry
-    /// to hold a valid, non-null, non-`undefined`, plain 2-property numeric-offset `{ $b, $o }`
-    /// slot (never a field/prefix/scaled/window slot or numeric address).
-    fn compute_proven_plain_numeric_slots(
+    /// to hold either a valid plain 2-property `{ $b, $o }` slot (`Numeric` or `FieldOrCell`) or
+    /// an inactive PEA `ConstTree::Unit` (`undefined`) dummy on a `BlockParam` edge that also has
+    /// at least one genuine proven slot predecessor.
+    fn compute_proven_plain_slots(
         &self,
         rpo: &[RBlockId],
         reachable: &[bool],
         has_i64_array: bool,
-    ) -> Vec<bool> {
+    ) -> (Vec<SlotProvenance>, Vec<PlainSlotOp>) {
         let func = self.scan.func;
         let has_invoke = self.scan.features.has_invoke();
-        let mut proven = vec![false; func.values.len()];
+        let n_vals = func.values.len();
+        let mut proven = vec![SlotProvenance::None; n_vals];
+        let mut op_class = vec![PlainSlotOp::None; n_vals];
         let mut any = false;
         for &b in rpo {
             let block = &func.blocks[b];
             if b != RBlockId(0) && !self.scan.preds[b.0 as usize].is_empty() {
                 for &param in &block.params {
                     if self.is_plain_physical_slot_candidate(param, has_i64_array) {
-                        proven[param.0 as usize] = true;
+                        proven[param.0 as usize] = SlotProvenance::Numeric;
                         any = true;
                     }
                 }
@@ -2169,16 +2577,29 @@ impl<'a> Inliner<'a> {
                     continue;
                 }
                 let Some(res) = op.result else { continue };
-                if self.is_plain_physical_slot_candidate(res, has_i64_array)
-                    && self.is_structurally_plain_slot_op(op, res)
-                {
-                    proven[res.0 as usize] = true;
-                    any = true;
+                if !self.is_plain_physical_slot_candidate(res, has_i64_array) {
+                    continue;
+                }
+                let cls = self.classify_plain_slot_op(op, res);
+                op_class[res.0 as usize] = cls;
+                match cls {
+                    PlainSlotOp::None => {}
+                    PlainSlotOp::SeedFieldOrCell => {
+                        proven[res.0 as usize] = SlotProvenance::FieldOrCell;
+                        any = true;
+                    }
+                    PlainSlotOp::SeedNumeric
+                    | PlainSlotOp::Propagate(_)
+                    | PlainSlotOp::RequireNumeric(_)
+                    | PlainSlotOp::OffsetFrom(_) => {
+                        proven[res.0 as usize] = SlotProvenance::Numeric;
+                        any = true;
+                    }
                 }
             }
         }
         if !any {
-            return proven;
+            return (proven, op_class);
         }
         loop {
             let mut changed = false;
@@ -2186,10 +2607,11 @@ impl<'a> Inliner<'a> {
                 let block = &func.blocks[b];
                 if b != RBlockId(0) && !block.params.is_empty() {
                     for (pos, &param) in block.params.iter().enumerate() {
-                        if !proven[param.0 as usize] {
+                        let cur = proven[param.0 as usize];
+                        if !cur.is_some() {
                             continue;
                         }
-                        let mut ok = false;
+                        let mut acc: Option<SlotProvenance> = None;
                         let mut bad = false;
                         for &pred in self.scan.preds[b.0 as usize].as_slice() {
                             if !reachable[pred.0 as usize] {
@@ -2203,13 +2625,19 @@ impl<'a> Inliner<'a> {
                             }
                             func.blocks[pred].term.for_each_target(|edge| {
                                 if edge.block == b {
-                                    ok = true;
-                                    if edge
-                                        .args
-                                        .get(pos)
-                                        .is_none_or(|&arg| !proven[arg.0 as usize])
-                                    {
-                                        bad = true;
+                                    match edge.args.get(pos).copied() {
+                                        None => bad = true,
+                                        Some(arg) => {
+                                            let ap = proven[arg.0 as usize];
+                                            if ap.is_some() {
+                                                acc = Some(match acc {
+                                                    None => ap,
+                                                    Some(prev) => prev.meet(ap),
+                                                });
+                                            } else if !self.is_const_unit_val(arg) {
+                                                bad = true;
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -2217,43 +2645,38 @@ impl<'a> Inliner<'a> {
                                 break;
                             }
                         }
-                        if !ok || bad {
-                            proven[param.0 as usize] = false;
+                        let next = if bad {
+                            SlotProvenance::None
+                        } else {
+                            acc.unwrap_or(SlotProvenance::None)
+                        };
+                        if next != cur {
+                            proven[param.0 as usize] = next;
                             changed = true;
                         }
                     }
                 }
                 for op in block.all_ops() {
                     let Some(res) = op.result else { continue };
-                    if !proven[res.0 as usize] {
+                    let cur = proven[res.0 as usize];
+                    if !cur.is_some() {
                         continue;
                     }
-                    let dep_ok = match &op.kind {
-                        OpKind::Copy(src)
-                        | OpKind::Move(src)
-                        | OpKind::Cast {
-                            kind: CastKind::Subtype,
-                            v: src,
-                            ..
+                    let next = match op_class[res.0 as usize] {
+                        PlainSlotOp::None => SlotProvenance::None,
+                        PlainSlotOp::SeedNumeric => SlotProvenance::Numeric,
+                        PlainSlotOp::SeedFieldOrCell => SlotProvenance::FieldOrCell,
+                        PlainSlotOp::Propagate(src) => proven[src.0 as usize],
+                        PlainSlotOp::RequireNumeric(src) | PlainSlotOp::OffsetFrom(src) => {
+                            if proven[src.0 as usize].is_numeric() {
+                                SlotProvenance::Numeric
+                            } else {
+                                SlotProvenance::None
+                            }
                         }
-                        | OpKind::Binary {
-                            op: BinaryOp::Offset,
-                            l: src,
-                            ..
-                        } => proven[src.0 as usize],
-                        OpKind::Cast {
-                            kind: CastKind::PtrToPtr,
-                            v: src,
-                            from,
-                            to,
-                        } => {
-                            same_elem_slice_to_slot(self.table, *from, *to)
-                                || proven[src.0 as usize]
-                        }
-                        _ => true,
                     };
-                    if !dep_ok {
-                        proven[res.0 as usize] = false;
+                    if next != cur {
+                        proven[res.0 as usize] = next;
                         changed = true;
                     }
                 }
@@ -2262,12 +2685,89 @@ impl<'a> Inliner<'a> {
                 break;
             }
         }
-        proven
+        self.prune_unseeded_plain_slots(rpo, &op_class, &mut proven);
+        (proven, op_class)
+    }
+
+    /// Eliminates vacuous `ConstTree::Unit`-only cycles (for example, a loop `BlockParam` fed
+    /// only by `ConstTree::Unit` and itself) so every surviving `BlockParam` has at least one
+    /// genuine reachable plain-slot producer.
+    fn prune_unseeded_plain_slots(
+        &self,
+        rpo: &[RBlockId],
+        op_class: &[PlainSlotOp],
+        proven: &mut [SlotProvenance],
+    ) {
+        let func = self.scan.func;
+        let mut seeded = vec![false; proven.len()];
+        let mut any_unseeded = false;
+        for (idx, &p) in proven.iter().enumerate() {
+            if p.is_some() {
+                if matches!(
+                    op_class[idx],
+                    PlainSlotOp::SeedNumeric | PlainSlotOp::SeedFieldOrCell
+                ) {
+                    seeded[idx] = true;
+                } else {
+                    any_unseeded = true;
+                }
+            }
+        }
+        if !any_unseeded {
+            return;
+        }
+        loop {
+            let mut changed = false;
+            for &b in rpo {
+                let block = &func.blocks[b];
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    let idx = res.0 as usize;
+                    if !proven[idx].is_some() || seeded[idx] {
+                        continue;
+                    }
+                    let src_seeded = match op_class[idx] {
+                        PlainSlotOp::Propagate(src)
+                        | PlainSlotOp::RequireNumeric(src)
+                        | PlainSlotOp::OffsetFrom(src) => seeded[src.0 as usize],
+                        PlainSlotOp::None
+                        | PlainSlotOp::SeedNumeric
+                        | PlainSlotOp::SeedFieldOrCell => false,
+                    };
+                    if src_seeded {
+                        seeded[idx] = true;
+                        changed = true;
+                    }
+                }
+                block.term.for_each_target(|edge| {
+                    let target = edge.block;
+                    if target == RBlockId(0) {
+                        return;
+                    }
+                    for (&param, &arg) in func.blocks[target].params.iter().zip(&edge.args) {
+                        let pidx = param.0 as usize;
+                        if proven[pidx].is_some() && !seeded[pidx] && seeded[arg.0 as usize] {
+                            seeded[pidx] = true;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (idx, p) in proven.iter_mut().enumerate() {
+            if p.is_some() && !seeded[idx] {
+                *p = SlotProvenance::None;
+            }
+        }
     }
 
     /// Expands [`Self::physical_slots`] to non-escaping plain 2-lane `PointerForm::Slot` offsets,
-    /// indexed views, copies/moves, slice-to-element casts, `NativeVecAsPtr`, and loop-carried /
-    /// merge `BlockParam`s whose uses never observe the `{ $b, $o }` object identity.
+    /// indexed views, plain field/cell views, `slice_get_unchecked`, copies/moves, slice-to-element
+    /// casts, `NativeVecAsPtr`, and loop-carried / `Option<&T>` `BlockParam`s whose uses never
+    /// observe the `{ $b, $o }` object identity.
     fn physicalize_slots(&mut self, rpo: &[RBlockId], doms: Option<&Dominators>) {
         let func = self.scan.func;
         let has_any_slot_val = func
@@ -2282,7 +2782,8 @@ impl<'a> Inliner<'a> {
             reachable[b.0 as usize] = true;
         }
         let has_i64_array = self.func_has_i64_array();
-        let proven_plain = self.compute_proven_plain_numeric_slots(rpo, &reachable, has_i64_array);
+        let (mut proven_plain, op_class) =
+            self.compute_proven_plain_slots(rpo, &reachable, has_i64_array);
 
         let n_vals = func.values.len();
         let mut slot_bits = vec![false; n_vals];
@@ -2292,11 +2793,12 @@ impl<'a> Inliner<'a> {
         for &v in &self.physical_slots {
             if !self.scan.uses[v.0 as usize].is_empty() && !slot_bits[v.0 as usize] {
                 slot_bits[v.0 as usize] = true;
+                proven_plain[v.0 as usize] = SlotProvenance::Numeric;
                 slot_count += 1;
             }
         }
-        for (idx, &is_proven) in proven_plain.iter().enumerate() {
-            if !is_proven || slot_bits[idx] {
+        for (idx, &prov) in proven_plain.iter().enumerate() {
+            if !prov.is_some() || slot_bits[idx] {
                 continue;
             }
             let uses = self.scan.uses[idx].as_slice();
@@ -2340,12 +2842,20 @@ impl<'a> Inliner<'a> {
         }
         let local_doms = (doms.is_none() && has_slot_param).then(|| Dominators::of(func));
         let eff_doms = doms.or(local_doms.as_ref());
-        self.prune_and_finalize_physical_slots(eff_doms, slot_bits, slot_count);
+        self.prune_and_finalize_physical_slots(
+            eff_doms,
+            &proven_plain,
+            &op_class,
+            slot_bits,
+            slot_count,
+        );
     }
 
     fn prune_and_finalize_physical_slots(
         &mut self,
         doms: Option<&Dominators>,
+        proven: &[SlotProvenance],
+        op_class: &[PlainSlotOp],
         mut slot_bits: Vec<bool>,
         mut slot_count: usize,
     ) {
@@ -2360,8 +2870,12 @@ impl<'a> Inliner<'a> {
                     op.kind.for_each_use(|used| {
                         if slot_bits[used.0 as usize]
                             && (is_invoke_op
-                                || !slot_use_allowed(
-                                    &op.kind, used, op.result, &slot_bits, self.table,
+                                || !self.slot_use_allowed(
+                                    &op.kind,
+                                    used,
+                                    op.result,
+                                    proven[used.0 as usize],
+                                    &slot_bits,
                                 ))
                         {
                             refused.push(used);
@@ -2385,8 +2899,15 @@ impl<'a> Inliner<'a> {
                         if slot_bits[arg.0 as usize] && !slot_bits[param.0 as usize] {
                             refused.push(arg);
                         }
+                        let is_inline_seed = self.inline_bits[arg.0 as usize]
+                            && matches!(
+                                op_class[arg.0 as usize],
+                                PlainSlotOp::SeedNumeric | PlainSlotOp::SeedFieldOrCell
+                            );
                         if slot_bits[param.0 as usize]
                             && !slot_bits[arg.0 as usize]
+                            && !self.is_const_unit_val(arg)
+                            && !is_inline_seed
                             && doms.is_some_and(|d| d.dominates(target, block_id))
                         {
                             refused.push(param);
@@ -2426,6 +2947,120 @@ impl<'a> Inliner<'a> {
             }
         }
         self.physical_slots = slots;
+    }
+
+    /// Whether `kind` consumes a scalar-carried thin pointer without observing its record.
+    fn slot_use_allowed(
+        &self,
+        kind: &OpKind,
+        value: ValueId,
+        result: Option<ValueId>,
+        provenance: SlotProvenance,
+        slot_bits: &[bool],
+    ) -> bool {
+        match kind {
+            OpKind::Copy(source) | OpKind::Move(source) => {
+                *source == value
+                    && result.is_some_and(|r| slot_bits.get(r.0 as usize).copied().unwrap_or(false))
+            }
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v,
+                from,
+                to,
+            } => {
+                *v == value
+                    && result.is_some_and(|r| slot_bits.get(r.0 as usize).copied().unwrap_or(false))
+                    && same_plain_slot_pointee(self.table, *from, *to)
+            }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v,
+                from,
+                to,
+            } => {
+                provenance.is_numeric()
+                    && *v == value
+                    && result.is_some_and(|r| slot_bits.get(r.0 as usize).copied().unwrap_or(false))
+                    && same_plain_slot_pointee(self.table, *from, *to)
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            }
+            | OpKind::Deref(v) => *v == value,
+            OpKind::StoreThrough { ptr, v } => *ptr == value && *v != value,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => provenance.is_numeric() && *l == value && *r != value,
+            OpKind::BorrowView {
+                root: Root::Value(root),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(root),
+                path,
+                ..
+            } => {
+                if *root != value
+                    || !matches!(path.first(), Some(Proj::Deref))
+                    || path
+                        .iter()
+                        .any(|step| matches!(step, Proj::Index(idx) if *idx == value))
+                {
+                    return false;
+                }
+                if provenance.is_numeric() {
+                    return true;
+                }
+                // For `FieldOrCell` slots, ensure a single-deref reborrow cannot escape to an
+                // address-observing op (which would attach `$bo`/`$ps` metadata on the originating
+                // `BorrowView` field slot). Multi-deref paths dereference an inner loaded pointer
+                // and never observe `value`'s own address.
+                if path.iter().filter(|p| matches!(p, Proj::Deref)).count() >= 2 {
+                    return true;
+                }
+                let Some(res) = result else {
+                    return true;
+                };
+                if slot_bits.get(res.0 as usize).copied().unwrap_or(false) {
+                    return true;
+                }
+                let res_uses = self.scan.uses[res.0 as usize].as_slice();
+                !res_uses.is_empty()
+                    && res_uses.iter().all(|u| {
+                        u.site
+                            .op_index()
+                            .and_then(|pos| self.scan.func.blocks[u.block].op(pos))
+                            .is_some_and(|uop| match &uop.kind {
+                                OpKind::Deref(p) => *p == res,
+                                OpKind::StoreThrough { ptr, v } => *ptr == res && *v != res,
+                                OpKind::Unary {
+                                    op: UnaryOp::PtrMetadata,
+                                    v,
+                                    ..
+                                } => *v == res,
+                                OpKind::Drop {
+                                    root: Root::Value(r),
+                                    path,
+                                    glue: DropGlue::None,
+                                } => *r == res && path.is_empty(),
+                                _ => false,
+                            })
+                    })
+            }
+            OpKind::Drop {
+                root: Root::Value(root),
+                path,
+                glue: DropGlue::None,
+            } => *root == value && path.is_empty(),
+            _ => false,
+        }
     }
 
     // -- inlining -----------------------------------------------------------------------------
@@ -4435,67 +5070,6 @@ fn same_plain_slot_pointee(table: &TypeTable, from: TypeId, to: TypeId) -> bool 
         })
 }
 
-/// Whether `kind` consumes a scalar-carried thin pointer without observing its record.
-fn slot_use_allowed(
-    kind: &OpKind,
-    value: ValueId,
-    result: Option<ValueId>,
-    slot_bits: &[bool],
-    table: &TypeTable,
-) -> bool {
-    match kind {
-        OpKind::Copy(source) | OpKind::Move(source) => {
-            *source == value
-                && result.is_some_and(|r| slot_bits.get(r.0 as usize).copied().unwrap_or(false))
-        }
-        OpKind::Cast {
-            kind: CastKind::Subtype | CastKind::PtrToPtr,
-            v,
-            from,
-            to,
-        } => {
-            *v == value
-                && result.is_some_and(|r| slot_bits.get(r.0 as usize).copied().unwrap_or(false))
-                && same_plain_slot_pointee(table, *from, *to)
-        }
-        OpKind::Unary {
-            op: UnaryOp::PtrMetadata,
-            v,
-            ..
-        }
-        | OpKind::Deref(v) => *v == value,
-        OpKind::StoreThrough { ptr, v } => *ptr == value && *v != value,
-        OpKind::Binary {
-            op: BinaryOp::Offset,
-            l,
-            r,
-            ..
-        } => *l == value && *r != value,
-        OpKind::BorrowView {
-            root: Root::Value(root),
-            path,
-            ..
-        }
-        | OpKind::RawView {
-            root: Root::Value(root),
-            path,
-            ..
-        } => {
-            *root == value
-                && matches!(path.first(), Some(Proj::Deref))
-                && !path
-                    .iter()
-                    .any(|step| matches!(step, Proj::Index(idx) if *idx == value))
-        }
-        OpKind::Drop {
-            root: Root::Value(root),
-            path,
-            glue: DropGlue::None,
-        } => *root == value && path.is_empty(),
-        _ => false,
-    }
-}
-
 /// The `CellAlloc` ops that must create their cell's container ([`Plan::fresh_allocs`]).
 ///
 /// A cell is storage, and an aggregate's storage is its JavaScript object, so bringing an
@@ -5959,9 +6533,12 @@ mod tests {
             slice_policy: SliceCarrierPolicy::Standard,
             slot_policy: SlotScalarPolicy::Expanded {
                 byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                indirect_special: IndirectSlotSpecial::None,
-                array_special: ArraySlotSpecial::None,
+                soa: None,
+                pod_flat: None,
+                flat_fields: None,
+                flat_i64_array: None,
                 heap: None,
+                ptr_world: None,
             },
         };
 
@@ -6210,9 +6787,12 @@ mod tests {
             let direct_inline = FusePolicy {
                 slot_policy: SlotScalarPolicy::Expanded {
                     byte_views: ByteViewPlan::DirectInline,
-                    indirect_special: IndirectSlotSpecial::None,
-                    array_special: ArraySlotSpecial::None,
+                    soa: None,
+                    pod_flat: None,
+                    flat_fields: None,
+                    flat_i64_array: None,
                     heap: None,
+                    ptr_world: None,
                 },
                 ..expanded
             };
@@ -6450,9 +7030,12 @@ mod tests {
                 FusePolicy {
                     slot_policy: SlotScalarPolicy::Expanded {
                         byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                        indirect_special: IndirectSlotSpecial::None,
-                        array_special: ArraySlotSpecial::None,
+                        soa: None,
+                        pod_flat: None,
+                        flat_fields: None,
+                        flat_i64_array: None,
                         heap: Some(&disq_heap),
+                        ptr_world: None,
                     },
                     ..expanded
                 },
@@ -6470,9 +7053,12 @@ mod tests {
                 FusePolicy {
                     slot_policy: SlotScalarPolicy::Expanded {
                         byte_views: ByteViewPlan::ProxyFreeElideScalar,
-                        indirect_special: IndirectSlotSpecial::None,
-                        array_special: ArraySlotSpecial::None,
+                        soa: None,
+                        pod_flat: None,
+                        flat_fields: None,
+                        flat_i64_array: None,
                         heap: Some(&active_heap),
+                        ptr_world: None,
                     },
                     ..expanded
                 },
@@ -6582,9 +7168,12 @@ mod tests {
                 FusePolicy {
                     slot_policy: SlotScalarPolicy::Expanded {
                         byte_views: ByteViewPlan::RawByteDerefs,
-                        indirect_special: IndirectSlotSpecial::None,
-                        array_special: ArraySlotSpecial::None,
+                        soa: None,
+                        pod_flat: None,
+                        flat_fields: None,
+                        flat_i64_array: None,
                         heap: Some(&active_heap),
+                        ptr_world: None,
                     },
                     ..expanded
                 },
@@ -6749,5 +7338,1272 @@ mod tests {
             !plan.inline.contains(&call_res),
             "Purity::Effect call feeding only one arm of RTerm::Switch MUST NOT sink into EdgeCopy"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies per-type SoaPlan, FlatFieldsPlan, FlatI64ArrayPlan, and per-value World-2 physical_slots filtering"
+    )]
+    fn physical_slots_per_type_soa_flat_and_world2_exemptions() {
+        use std::num::NonZeroU64;
+
+        use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
+        use crate::analysis::heap::{HeapPlan, World2Mode};
+        use crate::analysis::ptr_world::{
+            solve_ptr_world, ComponentFlags, PtrNode, PtrWorldPartitionSummary, PtrWorldSolveConfig,
+        };
+        use crate::item::JsName;
+        use crate::plan::flat_fields::{
+            FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeafKind,
+        };
+        use crate::plan::flat_i64_array::{FlatI64ArrayInfo, FlatI64ArrayPlan};
+        use crate::plan::soa_vec::{SoaAggregate, SoaAggregateKind, SoaFields, SoaLayout, SoaPlan};
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            FieldDescriptor, FloatWidth, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, StructMeta, TypeDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let s_soa = interns.intern_str("SoaPair");
+        let s_plain = interns.intern_str("PlainPair");
+        let s_x = interns.intern_str("x");
+        let s_y = interns.intern_str("y");
+
+        let u32_ty = TypeId(1);
+        let u64_ty = TypeId(2);
+        let f64_ty = TypeId(3);
+        let arr_f64_2 = TypeId(4);
+        let arr_u64_2 = TypeId(5);
+        let soa_pair = TypeId(6);
+        let plain_pair = TypeId(7);
+        let slice_soa = TypeId(8);
+        let ref_mut_slice_soa = TypeId(9);
+        let ptr_mut_soa = TypeId(10);
+        let slice_plain = TypeId(11);
+        let ref_mut_slice_plain = TypeId(12);
+        let ptr_mut_plain = TypeId(13);
+        let slice_u64 = TypeId(14);
+        let ref_mut_slice_u64 = TypeId(15);
+        let ptr_mut_u64 = TypeId(16);
+        let slice_u32 = TypeId(17);
+        let ref_mut_slice_u32 = TypeId(18);
+        let ptr_mut_u32 = TypeId(19);
+
+        let mk_js = |peeled: TypeId, shape: JsShape, is_indirect: bool| JsFacts {
+            is_indirect,
+            shape,
+            ..JsFacts::plain(peeled)
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                u32_ty,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u64_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: mk_js(
+                u64_ty,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W64,
+                }),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(f64_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_f64_2,
+            name: None,
+            kind: TypeKind::Array {
+                element: f64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: mk_js(arr_f64_2, JsShape::Plain, true),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: arr_u64_2,
+            name: None,
+            kind: TypeKind::Array {
+                element: u64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: mk_js(arr_u64_2, JsShape::Plain, true),
+        });
+        for (id, name, hash) in [(soa_pair, s_soa, 1u64), (plain_pair, s_plain, 2u64)] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: Some(name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_x),
+                                ty: u32_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_y),
+                                ty: u32_ty,
+                                offset: 4,
+                            },
+                        ]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                js: mk_js(id, JsShape::Plain, true),
+            });
+        }
+        for (sid, rid, pid, elem, align) in [
+            (slice_soa, ref_mut_slice_soa, ptr_mut_soa, soa_pair, 4u64),
+            (
+                slice_plain,
+                ref_mut_slice_plain,
+                ptr_mut_plain,
+                plain_pair,
+                4u64,
+            ),
+            (slice_u64, ref_mut_slice_u64, ptr_mut_u64, u64_ty, 8u64),
+            (slice_u32, ref_mut_slice_u32, ptr_mut_u32, u32_ty, 4u64),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id: sid,
+                name: None,
+                kind: TypeKind::Slice(elem),
+                layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(align).unwrap()),
+                js: JsFacts::plain(sid),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: rid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: sid,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                js: mk_js(rid, JsShape::Pointer(PointerForm::FatSlice), false),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: pid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: elem,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: mk_js(pid, JsShape::Pointer(PointerForm::Slot), false),
+            });
+        }
+
+        let o = OriginId(0);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let build_offset_fn = |item_h: u64, ref_slice: TypeId, ptr_ty: TypeId, elem_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                mk_item(item_h),
+                Signature {
+                    arguments: vec![ref_slice, u32_ty],
+                    result: elem_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(ref_slice, o);
+            let idx = b.param(u32_ty, o);
+            let base = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: s,
+                    from: ref_slice,
+                    to: ptr_ty,
+                },
+                ptr_ty,
+                o,
+            );
+            let off = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: idx,
+                    ty: ptr_ty,
+                },
+                ptr_ty,
+                o,
+            );
+            let val = b.op(e, OpKind::Deref(off), elem_ty, o);
+            b.effect(e, OpKind::StoreThrough { ptr: off, v: val }, o);
+            b.terminate(e, RTerm::Return(Some(val)));
+            (b.finish(), off)
+        };
+
+        // 1. Per-type SoaPlan exemption: `PlainPair` enters `physical_slots` while `SoaPair` is
+        //    in `SoaPlan`, and `SoaPair` itself stays out.
+        let mut soa_layouts = BTreeMap::new();
+        soa_layouts.insert(
+            soa_pair,
+            SoaLayout {
+                elem_ty: soa_pair,
+                root: SoaAggregate {
+                    ty: soa_pair,
+                    kind: SoaAggregateKind::Struct,
+                    children: Vec::new(),
+                    field_to_child: BTreeMap::new(),
+                },
+                fields: SoaFields::new(),
+                elem_size: NonZeroU64::new(8).unwrap(),
+                min_cap: 4,
+                max_elems: 1024,
+                id: 0,
+                empty_name: JsName::from("$soa_empty"),
+                alloc_name: JsName::from("$soa_alloc"),
+                zeroed_name: JsName::from("$soa_zeroed"),
+                grow_name: JsName::from("$soa_grow"),
+                reserve_name: JsName::from("$soa_reserve"),
+                try_reserve_name: JsName::from("$soa_try_reserve"),
+                shrink_name: JsName::from("$soa_shrink"),
+                copy_name: JsName::from("$soa_copy"),
+            },
+        );
+        let soa_plan = SoaPlan::from_layouts_for_test(soa_layouts);
+        let (f_plain, off_plain) =
+            build_offset_fn(10, ref_mut_slice_plain, ptr_mut_plain, plain_pair);
+        let (f_soa, off_soa) = build_offset_fn(11, ref_mut_slice_soa, ptr_mut_soa, soa_pair);
+        let soa_policy = FusePolicy {
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            slice_policy: SliceCarrierPolicy::Standard,
+            slot_policy: SlotScalarPolicy::Expanded {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                soa: Some(&soa_plan),
+                pod_flat: None,
+                flat_fields: None,
+                flat_i64_array: None,
+                heap: None,
+                ptr_world: None,
+            },
+        };
+        let p_plain = plan_inner(
+            &f_plain,
+            None,
+            &interns.types,
+            &interns,
+            &Opts::default(),
+            soa_policy,
+        );
+        let p_soa = plan_inner(
+            &f_soa,
+            None,
+            &interns.types,
+            &interns,
+            &Opts::default(),
+            soa_policy,
+        );
+        assert!(
+            p_plain.physical_slots.contains(&off_plain),
+            "non-SoA indirect struct pointer must enter physical_slots when unrelated struct is in SoaPlan"
+        );
+        assert!(
+            !p_soa.physical_slots.contains(&off_soa),
+            "SoA struct pointer itself must stay out of physical_slots"
+        );
+
+        // 2. Non-empty `FlatFieldsPlan` does NOT ban `W64` pointers, while `FlatI64ArrayPlan` does.
+        let mut ff_entries = BTreeMap::new();
+        ff_entries.insert(
+            arr_f64_2,
+            FlatFieldsEntry::StandaloneArray(FlatArrayLayout {
+                len: 2,
+                elem_ty: f64_ty,
+                elem_kind: FlatLeafKind::DirectScalar,
+                keys: vec!["_0".into(), "_1".into()],
+            }),
+        );
+        let ff_plan = FlatFieldsPlan::from_entries(ff_entries);
+        let mut fi64_infos = BTreeMap::new();
+        fi64_infos.insert(
+            arr_u64_2,
+            FlatI64ArrayInfo {
+                len: 2,
+                signed: false,
+                elem_ty: u64_ty,
+            },
+        );
+        let fi64_plan = FlatI64ArrayPlan::from_infos(fi64_infos);
+        let (f_u64, off_u64) = build_offset_fn(12, ref_mut_slice_u64, ptr_mut_u64, u64_ty);
+        let p_u64_ff = plan_inner(
+            &f_u64,
+            None,
+            &interns.types,
+            &interns,
+            &Opts::default(),
+            FusePolicy {
+                slot_policy: SlotScalarPolicy::Expanded {
+                    byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                    soa: None,
+                    pod_flat: None,
+                    flat_fields: Some(&ff_plan),
+                    flat_i64_array: None,
+                    heap: None,
+                    ptr_world: None,
+                },
+                ..soa_policy
+            },
+        );
+        assert!(
+            p_u64_ff.physical_slots.contains(&off_u64),
+            "W64 pointer must still enter physical_slots when only FlatFieldsPlan is non-empty"
+        );
+        let p_u64_fi64 = plan_inner(
+            &f_u64,
+            None,
+            &interns.types,
+            &interns,
+            &Opts::default(),
+            FusePolicy {
+                slot_policy: SlotScalarPolicy::Expanded {
+                    byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                    soa: None,
+                    pod_flat: None,
+                    flat_fields: Some(&ff_plan),
+                    flat_i64_array: Some(&fi64_plan),
+                    heap: None,
+                    ptr_world: None,
+                },
+                ..soa_policy
+            },
+        );
+        assert!(
+            !p_u64_fi64.physical_slots.contains(&off_u64),
+            "W64 pointer must stay out of physical_slots when FlatI64ArrayPlan is non-empty"
+        );
+
+        // 3. World-2 per-value filtering and fail-closed `SliceCastOnly` without `FnPtrWorld`.
+        let w2_item = mk_item(13);
+        let mut b_w2 = FuncBuilder::new(
+            w2_item,
+            Signature {
+                arguments: vec![ref_mut_slice_u32, ref_mut_slice_u32, u32_ty],
+                result: u32_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let s_w1 = b_w2.param(ref_mut_slice_u32, o);
+        let s_w2 = b_w2.param(ref_mut_slice_u32, o);
+        let idx = b_w2.param(u32_ty, o);
+        let base_w1 = b_w2.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: s_w1,
+                from: ref_mut_slice_u32,
+                to: ptr_mut_u32,
+            },
+            ptr_mut_u32,
+            o,
+        );
+        let off_w1 = b_w2.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base_w1,
+                r: idx,
+                ty: ptr_mut_u32,
+            },
+            ptr_mut_u32,
+            o,
+        );
+        let v_w1 = b_w2.op(e, OpKind::Deref(off_w1), u32_ty, o);
+        b_w2.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: off_w1,
+                v: v_w1,
+            },
+            o,
+        );
+        let base_w2 = b_w2.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: s_w2,
+                from: ref_mut_slice_u32,
+                to: ptr_mut_u32,
+            },
+            ptr_mut_u32,
+            o,
+        );
+        let off_w2 = b_w2.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base_w2,
+                r: idx,
+                ty: ptr_mut_u32,
+            },
+            ptr_mut_u32,
+            o,
+        );
+        let v_w2 = b_w2.op(e, OpKind::Deref(off_w2), u32_ty, o);
+        b_w2.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: off_w2,
+                v: v_w2,
+            },
+            o,
+        );
+        let sum = b_w2.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: v_w1,
+                r: v_w2,
+                ty: u32_ty,
+            },
+            u32_ty,
+            o,
+        );
+        b_w2.terminate(e, RTerm::Return(Some(sum)));
+        let f_w2 = b_w2.finish();
+
+        let mut pw_summary = PtrWorldPartitionSummary::default();
+        pw_summary.record_item_node(
+            w2_item,
+            3,
+            PtrNode::FnParam {
+                item: w2_item,
+                param_idx: 0,
+            },
+        );
+        let w2_param_node = PtrNode::FnParam {
+            item: w2_item,
+            param_idx: 1,
+        };
+        pw_summary.record_item_node(w2_item, 3, w2_param_node);
+        pw_summary.add_flags(
+            w2_param_node,
+            ComponentFlags::from_bits(
+                ComponentFlags::HAS_W2_DEMAND | ComponentFlags::MAY_BE_RAW_ALLOC,
+            ),
+        );
+        let pw_plan = solve_ptr_world(
+            &pw_summary,
+            PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Active { all_raw: false },
+                ByteViewMode::ProxyFreeElideScalar,
+                true,
+                false,
+            ),
+        );
+        let w2_heap = HeapPlan::default().with_world2_mode(World2Mode::Active { all_raw: false });
+        let resolved_pw = pw_plan.resolve_func(
+            w2_item,
+            &f_w2,
+            &interns,
+            crate::lower::js::host::EMPTY_ITEMS,
+            &w2_heap,
+        );
+
+        let js_name = JsName::from("w2_test");
+        let summary_item = ItemSummary::synthetic_available(js_name.clone(), Some(w2_item));
+        let dummy_body = Body::Function(FnBody {
+            item: w2_item,
+            signature: f_w2.sig.clone(),
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+        });
+        let opts = Opts::default();
+        let plans = crate::lower::WholeProgramPlans {
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &w2_heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            summary: &summary_item,
+            body: crate::item::BodyRef::Decoded(&dummy_body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        assert!(
+            matches!(
+                FusePolicy::from_input(&input, None).slot_policy,
+                SlotScalarPolicy::SliceCastOnly
+            ),
+            "World-2 active without FnPtrWorld must fail closed to SliceCastOnly"
+        );
+        let w2_policy = FusePolicy::from_input(&input, Some(&resolved_pw));
+        let p_w2 = plan_inner(&f_w2, None, &interns.types, &interns, &opts, w2_policy);
+        assert!(
+            p_w2.physical_slots.contains(&off_w1),
+            "pure World-1 value in World-2-active function must enter physical_slots"
+        );
+        assert!(
+            !p_w2.physical_slots.contains(&off_w2),
+            "World-2 / needs_w2_guard value must stay out of physical_slots"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers ConstTree::Unit phi edges, slice_get_unchecked, and plain field/cell views with Offset/proto/transparent fail-closed checks"
+    )]
+    fn physical_slots_admits_const_unit_phi_slice_get_unchecked_and_field_cell_views() {
+        use std::num::NonZeroU64;
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{
+            FieldDescriptor, IntFacts, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            StructMeta, TransparentField, TypeDescriptor,
+        };
+
+        let mut interns = Interns::new();
+        let s_sgu = interns.intern_str("slice_get_unchecked");
+        let s_pair = interns.intern_str("Pair");
+        let s_x = interns.intern_str("x");
+        let s_y = interns.intern_str("y");
+        let s_proto_holder = interns.intern_str("ProtoHolder");
+        let s_proto = interns.intern_str("__proto__");
+        let s_wrap = interns.intern_str("WrapU32");
+        let s_inner = interns.intern_str("inner");
+
+        let u32_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let slice_u32 = TypeId(3);
+        let ref_mut_slice_u32 = TypeId(4);
+        let ref_mut_u32 = TypeId(5);
+        let ptr_mut_u32 = TypeId(6);
+        let pair_ty = TypeId(7);
+        let ref_mut_pair = TypeId(8);
+        let proto_ty = TypeId(9);
+        let ref_mut_proto = TypeId(10);
+        let wrap_ty = TypeId(11);
+        let ref_mut_wrap = TypeId(12);
+
+        let mk_js = |peeled: TypeId, shape: JsShape, is_indirect: bool| JsFacts {
+            is_indirect,
+            shape,
+            ..JsFacts::plain(peeled)
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                u32_ty,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: slice_u32,
+            name: None,
+            kind: TypeKind::Slice(u32_ty),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(slice_u32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_slice_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_u32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                ref_mut_slice_u32,
+                JsShape::Pointer(PointerForm::FatSlice),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_u32, JsShape::Pointer(PointerForm::Slot), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ptr_mut_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ptr_mut_u32, JsShape::Pointer(PointerForm::Slot), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: pair_ty,
+            name: Some(s_pair),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_pair,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_y),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(pair_ty, JsShape::Plain, true),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_pair,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: pair_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_pair, JsShape::Pointer(PointerForm::Thin), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: proto_ty,
+            name: Some(s_proto_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_proto_holder,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_proto),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_y),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(proto_ty, JsShape::Plain, true),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_proto,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: proto_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_proto, JsShape::Pointer(PointerForm::Thin), false),
+        });
+        let mut wrap_js = JsFacts::plain(u32_ty);
+        wrap_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: u32_ty,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: wrap_ty,
+            name: Some(s_wrap),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 8,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_wrap,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: wrap_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_wrap,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: wrap_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_wrap, JsShape::Pointer(PointerForm::Slot), false),
+        });
+
+        let o = OriginId(0);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 8,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let expanded = FusePolicy {
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            slice_policy: SliceCarrierPolicy::Standard,
+            slot_policy: SlotScalarPolicy::Expanded {
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                soa: None,
+                pod_flat: None,
+                flat_fields: None,
+                flat_i64_array: None,
+                heap: None,
+                ptr_world: None,
+            },
+        };
+
+        // 1a. `BlockParam` with `ConstTree::Unit` on the `None` edge and a plain slot on `Some`
+        //     enters `physical_slots`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(1),
+                Signature {
+                    arguments: vec![bool_ty, ref_mut_slice_u32, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(bool_ty, o);
+            let slice = b.param(ref_mut_slice_u32, o);
+            let idx = b.param(u32_ty, o);
+            let b_some = b.block();
+            let b_none = b.block();
+            let join = b.block();
+            let p_phi = b.block_param(join, ref_mut_u32, o);
+            let tag_phi = b.block_param(join, bool_ty, o);
+            let b_use = b.block();
+            let b_done = b.block();
+            let res_phi = b.block_param(b_done, u32_ty, o);
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                o,
+            );
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, b_some)],
+                    default: BlockTarget::bare(b_none),
+                },
+            );
+            let elem = b.op(
+                b_some,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let t_true = b.op(
+                b_some,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                o,
+            );
+            b.terminate(
+                b_some,
+                RTerm::Goto(BlockTarget::new(join, vec![elem, t_true])),
+            );
+            let undef = b.op(b_none, OpKind::Const(ConstTree::Unit), ref_mut_u32, o);
+            let t_false = b.op(
+                b_none,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                o,
+            );
+            b.terminate(
+                b_none,
+                RTerm::Goto(BlockTarget::new(join, vec![undef, t_false])),
+            );
+            b.terminate(
+                join,
+                RTerm::Switch {
+                    scrut: tag_phi,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, b_use)],
+                    default: BlockTarget::new(b_done, vec![c0]),
+                },
+            );
+            let val = b.op(b_use, OpKind::Deref(p_phi), u32_ty, o);
+            b.effect(b_use, OpKind::StoreThrough { ptr: p_phi, v: val }, o);
+            b.terminate(b_use, RTerm::Goto(BlockTarget::new(b_done, vec![val])));
+            b.terminate(b_done, RTerm::Return(Some(res_phi)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                p.physical_slots.contains(&p_phi),
+                "Option<&mut u32> BlockParam with ConstTree::Unit None edge must enter physical_slots"
+            );
+        }
+
+        // 1b. Negative: all-`ConstTree::Unit` `BlockParam` stays out of `physical_slots`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(2),
+                Signature {
+                    arguments: vec![bool_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(bool_ty, o);
+            let b1 = b.block();
+            let b2 = b.block();
+            let join = b.block();
+            let p_phi = b.block_param(join, ref_mut_u32, o);
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, b1)],
+                    default: BlockTarget::bare(b2),
+                },
+            );
+            let u1 = b.op(b1, OpKind::Const(ConstTree::Unit), ref_mut_u32, o);
+            b.terminate(b1, RTerm::Goto(BlockTarget::new(join, vec![u1])));
+            let u2 = b.op(b2, OpKind::Const(ConstTree::Unit), ref_mut_u32, o);
+            b.terminate(b2, RTerm::Goto(BlockTarget::new(join, vec![u2])));
+            let v = b.op(join, OpKind::Deref(p_phi), u32_ty, o);
+            b.terminate(join, RTerm::Return(Some(v)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                !p.physical_slots.contains(&p_phi),
+                "all-ConstTree::Unit BlockParam must stay out of physical_slots"
+            );
+        }
+
+        // 2. `Intrinsic("slice_get_unchecked")` enters `physical_slots`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(3),
+                Signature {
+                    arguments: vec![ref_mut_slice_u32, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let slice = b.param(ref_mut_slice_u32, o);
+            let idx = b.param(u32_ty, o);
+            let sgu = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_sgu,
+                    types: vec![u32_ty],
+                    fallback: None,
+                    args: vec![slice, idx],
+                    track_caller: CallerLocation::None,
+                },
+                ptr_mut_u32,
+                o,
+            );
+            let v = b.op(e, OpKind::Deref(sgu), u32_ty, o);
+            b.effect(e, OpKind::StoreThrough { ptr: sgu, v }, o);
+            b.terminate(e, RTerm::Return(Some(v)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                p.physical_slots.contains(&sgu),
+                "Intrinsic(slice_get_unchecked) on safe slice must enter physical_slots"
+            );
+        }
+
+        // 3a. Plain `Proj::Field` `BorrowView` enters `physical_slots` for Deref/StoreThrough
+        //     and FAILS CLOSED when fed into `BinaryOp::Offset`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(4),
+                Signature {
+                    arguments: vec![ref_mut_pair],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let pair = b.param(ref_mut_pair, o);
+            let fv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pair),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let v = b.op(e, OpKind::Deref(fv), u32_ty, o);
+            b.effect(e, OpKind::StoreThrough { ptr: fv, v }, o);
+            b.terminate(e, RTerm::Return(Some(v)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                p.physical_slots.contains(&fv),
+                "plain Proj::Field BorrowView used by Deref/StoreThrough must enter physical_slots"
+            );
+
+            // Feed the same `Proj::Field` BorrowView into `BinaryOp::Offset` -> must fail closed!
+            let mut b_off = FuncBuilder::new(
+                mk_item(5),
+                Signature {
+                    arguments: vec![ref_mut_pair, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e2 = FuncBuilder::ENTRY;
+            let pair2 = b_off.param(ref_mut_pair, o);
+            let step = b_off.param(u32_ty, o);
+            let fv2 = b_off.op(
+                e2,
+                OpKind::BorrowView {
+                    root: Root::Value(pair2),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let off = b_off.op(
+                e2,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: fv2,
+                    r: step,
+                    ty: ref_mut_u32,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let v2 = b_off.op(e2, OpKind::Deref(off), u32_ty, o);
+            b_off.effect(e2, OpKind::StoreThrough { ptr: off, v: v2 }, o);
+            b_off.terminate(e2, RTerm::Return(Some(v2)));
+            let func_off = b_off.finish();
+            let p_off = plan_inner(
+                &func_off,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                !p_off.physical_slots.contains(&fv2) && !p_off.physical_slots.contains(&off),
+                "FieldOrCell slot fed into BinaryOp::Offset must fail closed out of physical_slots"
+            );
+        }
+
+        // 3b. Empty-path boxed `Root::Cell` view enters `physical_slots` for Deref/StoreThrough
+        //     and FAILS CLOSED when fed into `BinaryOp::Offset`.
+        {
+            let mut b = FuncBuilder::new(
+                mk_item(6),
+                Signature {
+                    arguments: vec![u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let init = b.param(u32_ty, o);
+            let cell = b.cell(u32_ty, true, o);
+            b.effect(e, OpKind::CellStore { cell, v: init }, o);
+            let cv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let v = b.op(e, OpKind::Deref(cv), u32_ty, o);
+            b.effect(e, OpKind::StoreThrough { ptr: cv, v }, o);
+            b.terminate(e, RTerm::Return(Some(v)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                p.physical_slots.contains(&cv),
+                "empty-path boxed Root::Cell view must enter physical_slots for Deref/StoreThrough"
+            );
+
+            // Feed the same `Root::Cell` view into `BinaryOp::Offset` -> must fail closed!
+            let mut b_off = FuncBuilder::new(
+                mk_item(16),
+                Signature {
+                    arguments: vec![u32_ty, u32_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e2 = FuncBuilder::ENTRY;
+            let init2 = b_off.param(u32_ty, o);
+            let step = b_off.param(u32_ty, o);
+            let cell2 = b_off.cell(u32_ty, true, o);
+            b_off.effect(
+                e2,
+                OpKind::CellStore {
+                    cell: cell2,
+                    v: init2,
+                },
+                o,
+            );
+            let cv2 = b_off.op(
+                e2,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell2),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let off = b_off.op(
+                e2,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: cv2,
+                    r: step,
+                    ty: ref_mut_u32,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let v2 = b_off.op(e2, OpKind::Deref(off), u32_ty, o);
+            b_off.effect(e2, OpKind::StoreThrough { ptr: off, v: v2 }, o);
+            b_off.terminate(e2, RTerm::Return(Some(v2)));
+            let func_off = b_off.finish();
+            let p_off = plan_inner(
+                &func_off,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                !p_off.physical_slots.contains(&cv2) && !p_off.physical_slots.contains(&off),
+                "Root::Cell FieldOrCell slot fed into BinaryOp::Offset must fail closed out of physical_slots"
+            );
+        }
+
+        // 3c. Negative: `"__proto__"` field and `FieldKey::Transparent` field fail closed.
+        for (h, param_ty, desc) in [
+            (7u64, ref_mut_proto, "__proto__ field"),
+            (8u64, ref_mut_wrap, "transparent field"),
+        ] {
+            let mut b = FuncBuilder::new(
+                mk_item(h),
+                Signature {
+                    arguments: vec![param_ty],
+                    result: u32_ty,
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(param_ty, o);
+            let fv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                o,
+            );
+            let v = b.op(e, OpKind::Deref(fv), u32_ty, o);
+            b.effect(e, OpKind::StoreThrough { ptr: fv, v }, o);
+            b.terminate(e, RTerm::Return(Some(v)));
+            let func = b.finish();
+            let p = plan_inner(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+                expanded,
+            );
+            assert!(
+                !p.physical_slots.contains(&fv),
+                "{desc} BorrowView must fail closed out of physical_slots"
+            );
+        }
     }
 }

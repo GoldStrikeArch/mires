@@ -444,10 +444,20 @@ impl<'a> JsCx<'a> {
             }
         }
         let (value, may_be_undef) = match &op.kind {
+            OpKind::Copy(source) | OpKind::Move(source)
+                if self.is_plain_physical_slot_local(*source) =>
+            {
+                (self.expr_of(*source)?, false)
+            }
             OpKind::Copy(source) | OpKind::Move(source) => (
                 self.expr_of(*source)?,
                 self.ssa_value_may_be_undef_dummy(*source),
             ),
+            OpKind::Cast {
+                kind: CastKind::Subtype | CastKind::PtrToPtr,
+                v: source,
+                ..
+            } if self.is_plain_physical_slot_local(*source) => (self.op_expr(op, result)?, false),
             _ => (self.op_expr(op, result)?, self.op_may_be_undef_dummy(op)),
         };
         self.record_allocation_origin(result, &value);
@@ -566,6 +576,11 @@ impl<'a> JsCx<'a> {
             | OpKind::NativeRc(_)
             | OpKind::NativeVec(_)
             | OpKind::SoaVec(_) => false,
+            OpKind::Intrinsic { name, .. }
+                if self.interns.str(*name) == Some("slice_get_unchecked") =>
+            {
+                false
+            }
             OpKind::Copy(src)
             | OpKind::Move(src)
             | OpKind::Cast { v: src, .. }
@@ -675,8 +690,9 @@ impl<'a> JsCx<'a> {
         }
         // Destructure plain `{ $b, $o }` / `{ $b, $o, $l }` object literals directly onto the two
         // scalar lanes so non-droppable sub-expressions like `v.buf` never spill into a temporary
-        // `{ $b, $o }` object just to be unpacked again.
-        if !may_be_undef {
+        // `{ $b, $o }` object just to be unpacked again. An object literal is never `undefined` or
+        // `null`, so this destructuring is sound even when `may_be_undef` is conservatively `true`.
+        {
             let (prefix, tail) = super::super::ptr::peel_seq(value);
             if let Some((buf_expr, off_expr)) = extract_plain_slot_literal_lanes(&tail) {
                 let mut out = Vec::with_capacity(prefix.len() + 3);
@@ -5956,6 +5972,473 @@ mod raw_slot_init_guard_tests {
         assert!(
             js_unproven.contains("=== 0 ?") || js_unproven.contains("!== 0 ?"),
             "unproven raw entry pointer offset must fail closed and retain zero-offset guard:\n{js_unproven}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies zero-allocation JS emission for ConstTree::Unit Option<&mut u32> phi, slice_get_unchecked, and plain field/cell physical slots"
+    )]
+    fn physical_slot_const_unit_option_ref_slice_get_unchecked_and_field_views() {
+        let mut interns = Interns::new();
+        let s_sgu = interns.intern_str("slice_get_unchecked");
+        let s_pair = interns.intern_str("Pair");
+        let s_x = interns.intern_str("x");
+        let s_y = interns.intern_str("y");
+
+        let u32_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let slice_u32_ty = TypeId(3);
+        let ref_mut_slice_u32 = TypeId(4);
+        let ref_mut_u32 = TypeId(5);
+        let ptr_mut_u32 = TypeId(6);
+        let pair_ty = TypeId(7);
+        let ref_mut_pair = TypeId(8);
+
+        let mk_js = |peeled: TypeId, shape: JsShape, is_indirect: bool| JsFacts {
+            is_indirect,
+            shape,
+            ..JsFacts::plain(peeled)
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                u32_ty,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: slice_u32_ty,
+            name: None,
+            kind: TypeKind::Slice(u32_ty),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(slice_u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_slice_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                ref_mut_slice_u32,
+                JsShape::Pointer(PointerForm::FatSlice),
+                false,
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_u32, JsShape::Pointer(PointerForm::Slot), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ptr_mut_u32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ptr_mut_u32, JsShape::Pointer(PointerForm::Slot), false),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: pair_ty,
+            name: Some(s_pair),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_pair,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_x),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_y),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(pair_ty, JsShape::Plain, true),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_pair,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: pair_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_pair, JsShape::Pointer(PointerForm::Thin), false),
+        });
+
+        let lower = |name: &str,
+                     func: &mires_jir_ssa::repr::Func,
+                     profile: mires_object::opts::Profile|
+         -> String {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let dummy_body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let opts = Opts::for_profile(profile);
+            let plans = crate::lower::WholeProgramPlans {
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .unwrap()
+                    .decl,
+            )
+        };
+
+        const O: OriginId = OriginId(0);
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        // 1. PEA-scalarized `Option<&mut u32>`: `None` edge passes `ConstTree::Unit` and emits
+        //    `$buf = undefined` / `$off = undefined` with zero `{ $b, $o }` object literals.
+        let f_opt_ref = {
+            let mut b = FuncBuilder::new(
+                mk_item(10),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![bool_ty, ref_mut_slice_u32, u32_ty],
+                    result: u32_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let cond = b.param(bool_ty, O);
+            let slice = b.param(ref_mut_slice_u32, O);
+            let idx = b.param(u32_ty, O);
+            let b_some = b.block();
+            let b_none = b.block();
+            let join = b.block();
+            let p_phi = b.block_param(join, ref_mut_u32, O);
+            let tag_phi = b.block_param(join, bool_ty, O);
+            let b_use = b.block();
+            let b_done = b.block();
+            let res_phi = b.block_param(b_done, u32_ty, O);
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, b_some)],
+                    default: BlockTarget::bare(b_none),
+                },
+            );
+            let elem = b.op(
+                b_some,
+                OpKind::BorrowView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                O,
+            );
+            let t_true = b.op(
+                b_some,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                O,
+            );
+            b.terminate(
+                b_some,
+                RTerm::Goto(BlockTarget::new(join, vec![elem, t_true])),
+            );
+            let undef = b.op(b_none, OpKind::Const(ConstTree::Unit), ref_mut_u32, O);
+            let t_false = b.op(
+                b_none,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W8,
+                }),
+                bool_ty,
+                O,
+            );
+            b.terminate(
+                b_none,
+                RTerm::Goto(BlockTarget::new(join, vec![undef, t_false])),
+            );
+            b.terminate(
+                join,
+                RTerm::Switch {
+                    scrut: tag_phi,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, b_use)],
+                    default: BlockTarget::new(b_done, vec![c0]),
+                },
+            );
+            let cur = b.op(b_use, OpKind::Deref(p_phi), u32_ty, O);
+            let bumped = b.op(
+                b_use,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: c1,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.effect(
+                b_use,
+                OpKind::StoreThrough {
+                    ptr: p_phi,
+                    v: bumped,
+                },
+                O,
+            );
+            b.terminate(b_use, RTerm::Goto(BlockTarget::new(b_done, vec![bumped])));
+            b.terminate(b_done, RTerm::Return(Some(res_phi)));
+            b.finish()
+        };
+        let js_opt_dev = lower("opt_ref_dev", &f_opt_ref, mires_object::opts::Profile::Dev);
+        assert!(
+            js_opt_dev.contains("$buf = undefined") && js_opt_dev.contains("$off = undefined"),
+            "Option<&mut u32> None edge must assign undefined directly to $buf/$off lanes:\n{js_opt_dev}"
+        );
+        for (label, profile) in [
+            ("dev", mires_object::opts::Profile::Dev),
+            ("release", mires_object::opts::Profile::ReleaseSpeed),
+        ] {
+            let js = lower("opt_ref", &f_opt_ref, profile);
+            assert!(
+                !js.contains("$b:"),
+                "Option<&mut u32> ({label}) must emit zero {{ $b, $o }} slot literals:\n{js}"
+            );
+            assert!(
+                !js.contains("=== null"),
+                "Option<&mut u32> ({label}) must emit zero nullish-slot wrapper guards:\n{js}"
+            );
+        }
+
+        // 2. `Intrinsic("slice_get_unchecked")` emits zero `{ $b, $o }` slot literals.
+        let f_sgu = {
+            let mut b = FuncBuilder::new(
+                mk_item(11),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_mut_slice_u32, u32_ty],
+                    result: u32_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let slice = b.param(ref_mut_slice_u32, O);
+            let idx = b.param(u32_ty, O);
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let sgu = b.op(
+                e,
+                OpKind::Intrinsic {
+                    name: s_sgu,
+                    types: vec![u32_ty],
+                    fallback: None,
+                    args: vec![slice, idx],
+                    track_caller: CallerLocation::None,
+                },
+                ptr_mut_u32,
+                O,
+            );
+            let cur = b.op(e, OpKind::Deref(sgu), u32_ty, O);
+            let next = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: c1,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: sgu, v: next }, O);
+            b.terminate(e, RTerm::Return(Some(next)));
+            b.finish()
+        };
+        let js_sgu = lower("sgu_slot", &f_sgu, mires_object::opts::Profile::Dev);
+        assert!(
+            !js_sgu.contains("$b:"),
+            "slice_get_unchecked physical slot must emit zero {{ $b, $o }} literals:\n{js_sgu}"
+        );
+
+        // 3. Plain `Proj::Field` BorrowView and boxed `Root::Cell` BorrowView emit zero
+        //    `{ $b, $o }` slot literals.
+        let f_field_cell = {
+            let mut b = FuncBuilder::new(
+                mk_item(12),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_mut_pair, u32_ty],
+                    result: u32_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let pair = b.param(ref_mut_pair, O);
+            let init = b.param(u32_ty, O);
+            let cell = b.cell(u32_ty, true, O);
+            b.effect(e, OpKind::CellAlloc(cell), O);
+            b.effect(e, OpKind::CellStore { cell, v: init }, O);
+            let fv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(pair),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32,
+                O,
+            );
+            let cv = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_u32,
+                O,
+            );
+            let a = b.op(e, OpKind::Deref(fv), u32_ty, O);
+            let c = b.op(e, OpKind::Deref(cv), u32_ty, O);
+            let sum = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: a,
+                    r: c,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: fv, v: sum }, O);
+            b.effect(e, OpKind::StoreThrough { ptr: cv, v: sum }, O);
+            b.terminate(e, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        let js_fc = lower(
+            "field_cell_slot",
+            &f_field_cell,
+            mires_object::opts::Profile::Dev,
+        );
+        assert!(
+            !js_fc.contains("$b:"),
+            "plain field/cell physical slots must emit zero {{ $b, $o }} literals:\n{js_fc}"
         );
     }
 }

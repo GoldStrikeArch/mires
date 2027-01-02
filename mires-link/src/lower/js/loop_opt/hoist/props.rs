@@ -9,8 +9,8 @@ use crate::item::JsName;
 use crate::lower::js::ast_util::{
     alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmts_with,
     count_ident_reads_expr, expr_has_side_effect, expr_reads_ident, is_panic_callee,
-    negate_bool_expr, rt_shim_call, rt_shim_member, scan_local_rw_usage, stmts_definitely_diverge,
-    subst_ident_stmts, visit_local_writes_stmts, LocalRwSummary, WriteScanMode,
+    negate_bool_expr, rt_shim_call, rt_shim_member, stmts_definitely_diverge, subst_ident_stmts,
+    visit_local_writes_stmts, LocalRwSummary, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
     expr_has_non_panic_call, expr_is_proven_int32_or_u32, extract_iter0_then_body_mut,
@@ -6258,26 +6258,6 @@ struct LoopBodyPromoteMeta {
     post_len_after_loop: usize,
 }
 
-enum CounterPassMode<'a> {
-    PromoteAndPrune {
-        local_names: &'a mut HashSet<String>,
-        extra_decls: &'a mut Vec<(String, Option<Expr>)>,
-    },
-    PruneSpillsOnly {
-        local_names: &'a HashSet<String>,
-    },
-}
-
-impl CounterPassMode<'_> {
-    #[inline]
-    fn local_names(&self) -> &HashSet<String> {
-        match self {
-            Self::PromoteAndPrune { local_names, .. } => local_names,
-            Self::PruneSpillsOnly { local_names } => local_names,
-        }
-    }
-}
-
 /// Bottom-up effect summary collected across loop-containing `If` subtrees so enclosing `PreLoopFacts`
 /// updates run once per statement in O(N) instead of O(D^2) on chained `if / else if`.
 struct SubtreeEffects {
@@ -6298,7 +6278,8 @@ struct LoopBodyCtx {
 }
 
 struct CounterPromoteCx<'a> {
-    mode: CounterPassMode<'a>,
+    local_names: &'a mut HashSet<String>,
+    extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     closure_or_shadowed: &'a HashSet<String>,
     changed: bool,
 }
@@ -6310,7 +6291,7 @@ impl CounterPromoteCx<'_> {
         facts: &mut PreLoopFacts,
         effects_out: &mut Option<&mut SubtreeEffects>,
     ) {
-        let local_names = self.mode.local_names();
+        let local_names = &*self.local_names;
         match stmt {
             Stmt::FunctionDecl { .. } => {
                 if let Some(eff) = effects_out.as_deref_mut() {
@@ -6474,24 +6455,18 @@ impl CounterPromoteCx<'_> {
             &mut stmts[*i],
             &bracketed.bindings,
             facts,
-            self.mode.local_names(),
+            self.local_names,
             self.closure_or_shadowed,
         );
-        let (pre_len, post_len, promoted_keys) = match &mut self.mode {
-            CounterPassMode::PromoteAndPrune {
-                local_names,
-                extra_decls,
-            } => try_promote_scalar_counters_at(
-                stmts,
-                *i,
-                facts,
-                &bracketed.pairs,
-                local_names,
-                extra_decls,
-                self.closure_or_shadowed,
-            ),
-            CounterPassMode::PruneSpillsOnly { .. } => (0, 0, Vec::new()),
-        };
+        let (pre_len, post_len, promoted_keys) = try_promote_scalar_counters_at(
+            stmts,
+            *i,
+            facts,
+            &bracketed.pairs,
+            self.local_names,
+            self.extra_decls,
+            self.closure_or_shadowed,
+        );
         if pre_len + post_len > 0 {
             loop_changed = true;
             *i += pre_len;
@@ -7042,74 +7017,6 @@ impl CounterPromoteCx<'_> {
     }
 }
 
-fn has_any_bracketed_loop(stmts: &[Stmt]) -> bool {
-    for (i, stmt) in stmts.iter().enumerate() {
-        if stmt.as_loop().is_some()
-            && !collect_bracketed_promoted_bindings(stmts, i)
-                .bindings
-                .is_empty()
-        {
-            return true;
-        }
-        let found = match stmt {
-            Stmt::FunctionDecl { .. } => false,
-            Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => has_any_bracketed_loop(b),
-            Stmt::If(_, tb, eb) => {
-                has_any_bracketed_loop(tb) || eb.as_deref().is_some_and(has_any_bracketed_loop)
-            }
-            Stmt::Labeled(_, inner) => has_any_bracketed_loop(std::slice::from_ref(inner.as_ref())),
-            Stmt::Switch(_, cases) => cases.iter().any(|c| has_any_bracketed_loop(c.body())),
-            Stmt::TryCatch { body, handler, .. } => {
-                has_any_bracketed_loop(body) || has_any_bracketed_loop(handler)
-            }
-            _ => false,
-        };
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
-/// Targeted post-slot-elision pass that ONLY prunes now-redundant mid-loop `obj.prop = local`
-/// spills inside loops already bracketed by `local = obj.prop; <loop> obj.prop = local;`.
-pub(super) fn prune_redundant_bracketed_counter_spills(
-    stmts: &mut Vec<Stmt>,
-    local_names: &HashSet<String>,
-) -> bool {
-    if !has_any_bracketed_loop(stmts) {
-        return false;
-    }
-    let rw = scan_local_rw_usage(stmts, Some(local_names));
-    if rw.has_raw {
-        return false;
-    }
-    let closure_or_shadowed: HashSet<String> = rw
-        .usage
-        .into_iter()
-        .filter(|(_, u)| u.in_closure || u.shadowed)
-        .map(|(n, _)| n)
-        .collect();
-    let (tree, root) = LoopTree::build(stmts, false);
-    let mut facts = PreLoopFacts::default();
-    let mut cx = CounterPromoteCx {
-        mode: CounterPassMode::PruneSpillsOnly { local_names },
-        closure_or_shadowed: &closure_or_shadowed,
-        changed: false,
-    };
-    cx.visit_block(
-        stmts,
-        &tree,
-        root,
-        CounterFlow {
-            facts: &mut facts,
-            effects_out: None,
-            need_facts_after: false,
-        },
-    );
-    cx.changed
-}
-
 /// Promotes call-free loop struct-field scalar counters (`a.pos = a.pos + 1 | 0`) to a JS local
 /// variable `$lp_N` with writeback on every loop exit (normal loop exit, `return`, `throw`,
 /// panic calls, and outer-targeting labeled `break`/`continue`), failing closed on any aliasing
@@ -7133,10 +7040,8 @@ pub(super) fn promote_loop_scalar_counters(
     let (tree, root) = LoopTree::build(stmts, false);
     let mut facts = PreLoopFacts::default();
     let mut cx = CounterPromoteCx {
-        mode: CounterPassMode::PromoteAndPrune {
-            local_names,
-            extra_decls,
-        },
+        local_names,
+        extra_decls,
         closure_or_shadowed: &closure_or_shadowed,
         changed: false,
     };
@@ -8920,15 +8825,10 @@ if (er1 !== er2) throw new Error(`escaped_fresh mismatch: ${{er1}} vs ${{er2}}`)
                 jsast::id("f"),
             )
         };
-        let slot_deref_h = || {
-            jsast::index(
-                jsast::member(jsast::id("h"), mires_jsast::ptr::BUF),
-                jsast::member(jsast::id("h"), mires_jsast::ptr::OFF),
-            )
-        };
 
-        // 1. Positive: exact Wave 7A `fuse$impl_11_try_fold` loop shape run through full
-        //    `run_speed_post_opts` (Task 1a elides `h` + Task 1b hoists `g.end`/`g.ptr`,
+        // 1. Positive: post-SSA `fuse$impl_11_try_fold` loop shape (after typed-SSA
+        //    `promote_null_niche_opt_ref_from_elem_load` eliminates the intermediate nullable slot)
+        //    run through full `run_speed_post_opts` (`hoist_props` hoists `g.end`/`g.ptr`,
         //    iter-0-guards `$hp_1.$b`/`$hp_1.$o`, and promotes `g.pos` to `$lp_0` with
         //    writebacks ONLY on `break a` and post-loop `break`).
         let orig = Stmt::FunctionDecl {
@@ -8939,7 +8839,6 @@ if (er1 !== er2) throw new Error(`escaped_fresh mismatch: ${{er1}} vs ${{er2}}`)
                     ("e".to_owned(), None),
                     ("f".to_owned(), None),
                     ("g".to_owned(), None),
-                    ("h".to_owned(), None),
                     ("j".to_owned(), None),
                     ("p".to_owned(), None),
                     ("s".to_owned(), None),
@@ -8986,36 +8885,11 @@ if (er1 !== er2) throw new Error(`escaped_fresh mismatch: ${{er1}} vs ${{er2}}`)
                                 ),
                             ),
                             Stmt::If(
-                                jsast::binary(BinOp::StrictEq, jsast::id("t"), Expr::Null),
-                                vec![jsast::assign_stmt(AssignTarget::ident("h"), Expr::Null)],
-                                Some(vec![jsast::assign_stmt(
-                                    AssignTarget::ident("h"),
-                                    jsast::cond(
-                                        jsast::binary(
-                                            BinOp::StrictEq,
-                                            jsast::id("f"),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::id("e"),
-                                        jsast::object_of(vec![
-                                            (
-                                                mires_jsast::ptr::BUF,
-                                                jsast::member(
-                                                    jsast::id("e"),
-                                                    mires_jsast::ptr::BUF,
-                                                ),
-                                            ),
-                                            (mires_jsast::ptr::OFF, elem_idx()),
-                                        ]),
-                                    ),
-                                )]),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::StrictNe, jsast::id("h"), Expr::Null),
+                                jsast::binary(BinOp::StrictNe, jsast::id("t"), Expr::Null),
                                 vec![
                                     jsast::assign_stmt(
                                         AssignTarget::ident("s"),
-                                        jsast::member(slot_deref_h(), "$v"),
+                                        jsast::member(jsast::id("t"), "$v"),
                                     ),
                                     jsast::assign_stmt(
                                         AssignTarget::ident("p"),
@@ -9609,8 +9483,8 @@ for (const [ptr, pos, end] of [
 
     #[test]
     fn fuse_try_fold_pre_licm_copy_prop_and_redundant_spill_pruning() {
-        // 1. End-to-end Wave 9B `fuse::try_fold` with pattern-binding copy `s = g; w = s.$b[s.$o]`:
-        //    pre-LICM copy-prop + slot_deref eliminates `g` BEFORE `hoist_props`, so `hoist_props`
+        // 1. End-to-end post-SSA `fuse::try_fold` with pattern-binding copy `s = x; t = s["dom"]`:
+        //    pre-LICM copy-prop propagates `s -> x` BEFORE `hoist_props`, so `hoist_props`
         //    never even inserts a mid-loop `f.pos = $lp_0` spill!
         let orig_pre_licm = Stmt::FunctionDecl {
             name: "fuse_end_to_end".to_owned(),
@@ -9621,9 +9495,7 @@ for (const [ptr, pos, end] of [
                     ("l".to_owned(), None),
                     ("p".to_owned(), None),
                     ("x".to_owned(), None),
-                    ("g".to_owned(), None),
                     ("s".to_owned(), None),
-                    ("w".to_owned(), None),
                     ("t".to_owned(), None),
                     ("j".to_owned(), None),
                 ]),
@@ -9672,54 +9544,12 @@ for (const [ptr, pos, end] of [
                                 ),
                             ),
                             Stmt::If(
-                                jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Null),
-                                vec![jsast::assign_stmt(AssignTarget::ident("g"), Expr::Null)],
-                                Some(vec![jsast::assign_stmt(
-                                    AssignTarget::ident("g"),
-                                    jsast::cond(
-                                        jsast::binary(
-                                            BinOp::StrictEq,
-                                            jsast::id("l"),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::id("p"),
-                                        jsast::object_of(vec![
-                                            (
-                                                mires_jsast::ptr::BUF,
-                                                jsast::member(
-                                                    jsast::id("p"),
-                                                    mires_jsast::ptr::BUF,
-                                                ),
-                                            ),
-                                            (
-                                                mires_jsast::ptr::OFF,
-                                                jsast::binary(
-                                                    BinOp::Add,
-                                                    jsast::member(
-                                                        jsast::id("p"),
-                                                        mires_jsast::ptr::OFF,
-                                                    ),
-                                                    jsast::id("l"),
-                                                ),
-                                            ),
-                                        ]),
-                                    ),
-                                )]),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::StrictNe, jsast::id("g"), Expr::Null),
+                                jsast::binary(BinOp::StrictNe, jsast::id("x"), Expr::Null),
                                 vec![
-                                    jsast::assign_stmt(AssignTarget::ident("s"), jsast::id("g")),
-                                    jsast::assign_stmt(
-                                        AssignTarget::ident("w"),
-                                        jsast::index(
-                                            jsast::member(jsast::id("s"), mires_jsast::ptr::BUF),
-                                            jsast::member(jsast::id("s"), mires_jsast::ptr::OFF),
-                                        ),
-                                    ),
+                                    jsast::assign_stmt(AssignTarget::ident("s"), jsast::id("x")),
                                     jsast::assign_stmt(
                                         AssignTarget::ident("t"),
-                                        jsast::index(jsast::id("w"), jsast::string("dom")),
+                                        jsast::index(jsast::id("s"), jsast::string("dom")),
                                     ),
                                     Stmt::If(
                                         jsast::binary(
@@ -9799,10 +9629,9 @@ for (const [ptr, pos, end] of [
 
     #[test]
     fn prune_redundant_bracketed_counter_spills_and_fails_closed() {
-        // 1. Direct post-LICM redundant spill pruning: already-promoted loop with baked-in
-        //    mid-loop `f.pos = d` right before `w = g.$b[g.$o]`. Step 3b eliminates `g` and
-        //    post-slot `hoist_props` prunes the mid-loop `f.pos = d`, keeping ONLY `break a` and
-        //    post-loop writebacks!
+        // 1. Direct redundant spill pruning inside `hoist_props`: already-promoted loop with a
+        //    baked-in mid-loop `f.pos = d` before pure `t = x["dom"]`. `hoist_props` prunes the
+        //    redundant mid-loop `f.pos = d`, keeping ONLY `break a` and post-loop writebacks!
         let orig_post_licm = Stmt::FunctionDecl {
             name: "fuse_post_licm_prune".to_owned(),
             params: vec!["h".to_owned(), "sn".to_owned()],
@@ -9816,8 +9645,6 @@ for (const [ptr, pos, end] of [
                     ("d".to_owned(), None),
                     ("l".to_owned(), None),
                     ("x".to_owned(), None),
-                    ("g".to_owned(), None),
-                    ("w".to_owned(), None),
                     ("t".to_owned(), None),
                     ("j".to_owned(), None),
                 ]),
@@ -9881,48 +9708,15 @@ for (const [ptr, pos, end] of [
                                 ),
                             ),
                             Stmt::If(
-                                jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Null),
-                                vec![jsast::assign_stmt(AssignTarget::ident("g"), Expr::Null)],
-                                Some(vec![jsast::assign_stmt(
-                                    AssignTarget::ident("g"),
-                                    jsast::cond(
-                                        jsast::binary(
-                                            BinOp::StrictEq,
-                                            jsast::id("l"),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::id("i"),
-                                        jsast::object_of(vec![
-                                            (mires_jsast::ptr::BUF, jsast::id("m")),
-                                            (
-                                                mires_jsast::ptr::OFF,
-                                                jsast::binary(
-                                                    BinOp::Add,
-                                                    jsast::id("n"),
-                                                    jsast::id("l"),
-                                                ),
-                                            ),
-                                        ]),
-                                    ),
-                                )]),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::StrictNe, jsast::id("g"), Expr::Null),
+                                jsast::binary(BinOp::StrictNe, jsast::id("x"), Expr::Null),
                                 vec![
                                     jsast::assign_stmt(
                                         AssignTarget::member(jsast::id("f"), "pos"),
                                         jsast::id("d"),
                                     ),
                                     jsast::assign_stmt(
-                                        AssignTarget::ident("w"),
-                                        jsast::index(
-                                            jsast::member(jsast::id("g"), mires_jsast::ptr::BUF),
-                                            jsast::member(jsast::id("g"), mires_jsast::ptr::OFF),
-                                        ),
-                                    ),
-                                    jsast::assign_stmt(
                                         AssignTarget::ident("t"),
-                                        jsast::index(jsast::id("w"), jsast::string("dom")),
+                                        jsast::index(jsast::id("x"), jsast::string("dom")),
                                     ),
                                     Stmt::If(
                                         jsast::binary(

@@ -9414,3 +9414,1277 @@ fn wave9c_diamond_cse_expands_live_outer_field_and_deref_and_fails_closed() {
         "StoreThrough between diamonds must invalidate outer-load expansion and diamond CSE"
     );
 }
+
+struct IndirectDerefTestEnv {
+    interns: Interns,
+    u32_ty: TypeId,
+    bool_ty: TypeId,
+    ref_u32: TypeId,
+    ref_str: TypeId,
+    owned_string_ty: TypeId,
+    ref_owned_string: TypeId,
+    set_u32_ty: TypeId,
+    ref_set_u32: TypeId,
+    set_str_ty: TypeId,
+    ref_set_str: TypeId,
+    /// `is_indirect: true, needs_clone: true`: `struct CopyItem { id: String, score: u32 }`
+    copy_item_ty: TypeId,
+    ref_copy_item: TypeId,
+    /// `is_indirect: true, needs_clone: false`: `struct OwnedItem { id: String, score: u32 }`
+    owned_item_ty: TypeId,
+    ref_owned_item: TypeId,
+    mut_ref_owned_item: TypeId,
+    as_str_callee: RCallee,
+    opaque_callee: RCallee,
+}
+
+fn intern_indirect_deref_primitives(
+    interns: &mut Interns,
+    ids: (TypeId, TypeId, TypeId, TypeId, TypeId, TypeId, TypeId),
+) {
+    let (u32_ty, bool_ty, ref_u32, str_ty, ref_str, owned_string_ty, ref_owned_string) = ids;
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let s_string = interns.intern_str("String");
+    let mut u32_js = base_js(u32_ty);
+    u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    u32_js.is_freeze = true;
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: u32_js,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_freeze: true,
+            ..base_js(bool_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_u32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Slot),
+            is_freeze: true,
+            ..base_js(ref_u32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_freeze: true,
+            ..base_js(str_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Str),
+            is_freeze: true,
+            ..base_js(ref_str)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: owned_string_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 8050,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: false,
+            is_freeze: true,
+            ..base_js(owned_string_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_owned_string,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: owned_string_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            is_freeze: true,
+            ..base_js(ref_owned_string)
+        },
+    });
+}
+
+fn build_indirect_deref_test_env() -> IndirectDerefTestEnv {
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).expect("non-zero");
+    let u32_ty = TypeId(800);
+    let bool_ty = TypeId(801);
+    let ref_u32 = TypeId(802);
+    let str_ty = TypeId(803);
+    let ref_str = TypeId(804);
+    let owned_string_ty = TypeId(805);
+    let ref_owned_string = TypeId(806);
+    let set_u32_ty = TypeId(807);
+    let ref_set_u32 = TypeId(808);
+    let set_str_ty = TypeId(809);
+    let ref_set_str = TypeId(810);
+    let copy_item_ty = TypeId(811);
+    let ref_copy_item = TypeId(812);
+    let mut_ref_copy_item = TypeId(813);
+    let owned_item_ty = TypeId(814);
+    let ref_owned_item = TypeId(815);
+    let mut_ref_owned_item = TypeId(816);
+
+    intern_indirect_deref_primitives(
+        &mut interns,
+        (
+            u32_ty,
+            bool_ty,
+            ref_u32,
+            str_ty,
+            ref_str,
+            owned_string_ty,
+            ref_owned_string,
+        ),
+    );
+
+    let s_set_u32 = interns.intern_str("HashSetU32");
+    let s_set_str = interns.intern_str("HashSetStr");
+    let s_copy_item = interns.intern_str("CopyItem");
+    let s_owned_item = interns.intern_str("OwnedItem");
+    let f_id = interns.intern_str("id");
+    let f_score = interns.intern_str("score");
+    let s_as_str = interns.intern_str("as_str");
+    let s_opaque = interns.intern_str("opaque_mut");
+
+    for (set_ty, ref_set_ty, name, hash) in [
+        (set_u32_ty, ref_set_u32, s_set_u32, 8070),
+        (set_str_ty, ref_set_str, s_set_str, 8090),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: set_ty,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: JsFacts {
+                is_indirect: true,
+                is_freeze: true,
+                ..base_js(set_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_set_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: set_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                is_freeze: true,
+                ..base_js(ref_set_ty)
+            },
+        });
+    }
+    for (item_ty, ref_ty, mut_ref_ty, name, needs_clone, hash) in [
+        (
+            copy_item_ty,
+            ref_copy_item,
+            mut_ref_copy_item,
+            s_copy_item,
+            true,
+            8110,
+        ),
+        (
+            owned_item_ty,
+            ref_owned_item,
+            mut_ref_owned_item,
+            s_owned_item,
+            false,
+            8140,
+        ),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: item_ty,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_id),
+                            ty: owned_string_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_score),
+                            ty: u32_ty,
+                            offset: 12,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone,
+                is_freeze: false,
+                ..base_js(item_ty)
+            },
+        });
+        for (rid, mutable) in [(ref_ty, false), (mut_ref_ty, true)] {
+            interns.intern_type(TypeDescriptor {
+                id: rid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: item_ty,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    is_freeze: true,
+                    ..base_js(rid)
+                },
+            });
+        }
+    }
+
+    IndirectDerefTestEnv {
+        interns,
+        u32_ty,
+        bool_ty,
+        ref_u32,
+        ref_str,
+        owned_string_ty,
+        ref_owned_string,
+        set_u32_ty,
+        ref_set_u32,
+        set_str_ty,
+        ref_set_str,
+        copy_item_ty,
+        ref_copy_item,
+        owned_item_ty,
+        ref_owned_item,
+        mut_ref_owned_item,
+        as_str_callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 8901,
+                },
+                instantiation: 0,
+            },
+            link_name: s_as_str,
+        },
+        opaque_callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 8902,
+                },
+                instantiation: 0,
+            },
+            link_name: s_opaque,
+        },
+    }
+}
+
+fn count_derefs(func: &Func) -> usize {
+    func.blocks
+        .iter()
+        .map(|b| {
+            b.plain_ops
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::Deref(_)))
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn indirect_deref_cse_case1_readonly_across_native_map_has() {
+    use crate::jir::semantic::StandardOperation;
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+    let set_meta = NativeMapMeta {
+        map_ty: env.set_str_ty,
+        key_ty: env.owned_string_ty,
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: false,
+    };
+
+    // Two read-only `Deref(ptr)` of a `Copy` (`is_indirect && needs_clone`) struct across
+    // `BorrowView(Field(id), mutable: false) -> NativeStrAsStr -> NativeMap::Has` and a
+    // dominated `Switch(has)` branch.
+    let build_fn = || {
+        let mut b = builder(vec![env.ref_copy_item, env.ref_set_str], env.u32_ty);
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+        let elem_ptr = b.param(env.ref_copy_item, O);
+        let set = b.param(env.ref_set_str, O);
+
+        let obj1 = b.op(entry, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let id_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(obj1),
+                path: vec![Proj::Field {
+                    field: 0,
+                    ty: env.owned_string_ty,
+                }],
+                mutable: false,
+            },
+            env.ref_owned_string,
+            O,
+        );
+        let id_str = b.op(
+            entry,
+            OpKind::Call {
+                callee: env.as_str_callee,
+                args: vec![id_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+            },
+            env.ref_str,
+            O,
+        );
+        let has = b.op(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_meta,
+                action: NativeMapAction::Has {
+                    map: set,
+                    key: NativeMapKey::StrRef { val: id_str },
+                },
+            })),
+            env.bool_ty,
+            O,
+        );
+        // Same-block second read-only deref after `NativeMap::Has`.
+        let obj2 = b.op(entry, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let s2 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj2,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: has,
+                scrut_ty: env.bool_ty,
+                cases: vec![SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+        // Dominated-branch third read-only deref.
+        let obj3 = b.op(then_bb, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let s3 = b.op(
+            then_bb,
+            OpKind::Field {
+                base: obj3,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let sum = b.op(
+            then_bb,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s2,
+                r: s3,
+                ty: env.u32_ty,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(then_bb, RTerm::Return(Some(sum)));
+        b.terminate(else_bb, RTerm::Return(Some(s2)));
+        (b.finish(), obj1, s2, then_bb)
+    };
+
+    // Standard mode: CSEs both `obj2` and `obj3` to `obj1`, then DCE sweeps to 1 `Deref`.
+    let (mut func, obj1, s2, then_bb) = build_fn();
+    func.verify(table).expect("pre-GVN verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&env.interns),
+        None,
+        &mut w,
+    ));
+    func.verify(table).expect("post-GVN verifies");
+    let entry_field = func.blocks[FuncBuilder::ENTRY]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(s2))
+        .expect("s2 field op");
+    assert_eq!(
+        entry_field.kind,
+        OpKind::Field {
+            base: obj1,
+            variant: None,
+            field: 1,
+        },
+        "second read-only indirect Deref across NativeMap::Has must CSE to obj1"
+    );
+    let then_field_base = func.blocks[then_bb]
+        .plain_ops
+        .iter()
+        .find_map(|op| match op.kind {
+            OpKind::Field { base, .. } => Some(base),
+            _ => None,
+        })
+        .expect("then_bb field op");
+    assert_eq!(
+        then_field_base, obj1,
+        "dominated read-only indirect Deref in then_bb must CSE to obj1"
+    );
+    assert!(dce::run_with(
+        &mut func,
+        table,
+        &dce::Options::default(),
+        &mut w,
+    ));
+    func.verify(table).expect("post-DCE verifies");
+    assert_eq!(
+        count_derefs(&func),
+        1,
+        "DCE must leave a single indirect Deref after Case 1 CSE"
+    );
+
+    // Dynamic witness mode must not emit an invalid scalar shadow check on indirect structs.
+    let (mut dw_func, dw_obj1, dw_s2, _) = build_fn();
+    let mut dw_w = Vec::new();
+    assert!(run_with_dynamic_witness(
+        &mut dw_func,
+        table,
+        Some(&env.interns),
+        None,
+        &mut dw_w,
+        true,
+    ));
+    dw_func.verify(table).expect("dynamic-witness GVN verifies");
+    let dw_field = dw_func.blocks[FuncBuilder::ENTRY]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(dw_s2))
+        .expect("dw s2 field op");
+    assert_eq!(
+        dw_field.kind,
+        OpKind::Field {
+            base: dw_obj1,
+            variant: None,
+            field: 1,
+        },
+        "dynamic-witness mode must still CSE indirect Deref without emitting bogus checks"
+    );
+}
+
+#[test]
+fn indirect_deref_cse_case2_dead_readonly_handoff_across_branch_and_same_block() {
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+    let set_u32_meta = NativeMapMeta {
+        map_ty: env.set_u32_ty,
+        key_ty: env.u32_ty,
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: false,
+    };
+    // 1. Positive Case 2 (Sub-pass 1B): `Field(Deref(ptr), score)` -> `NativeMap::Has` ->
+    //    `if (has) { return Deref(ptr); }` on a `!needs_clone` indirect struct.
+    {
+        let mut b = builder(
+            vec![env.ref_owned_item, env.ref_set_u32, env.owned_item_ty],
+            env.owned_item_ty,
+        );
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+        let elem_ptr = b.param(env.ref_owned_item, O);
+        let set = b.param(env.ref_set_u32, O);
+        let fallback = b.param(env.owned_item_ty, O);
+
+        let obj1 = b.op(entry, OpKind::Deref(elem_ptr), env.owned_item_ty, O);
+        let key = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let has = b.op(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_u32_meta,
+                action: NativeMapAction::Has {
+                    map: set,
+                    key: NativeMapKey::Direct {
+                        val: key,
+                        is_bool: false,
+                    },
+                },
+            })),
+            env.bool_ty,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: has,
+                scrut_ty: env.bool_ty,
+                cases: vec![SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+        let obj2 = b.op(then_bb, OpKind::Deref(elem_ptr), env.owned_item_ty, O);
+        b.terminate(then_bb, RTerm::Return(Some(obj2)));
+        b.terminate(else_bb, RTerm::Return(Some(fallback)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            table,
+            Some(&env.interns),
+            None,
+            &mut w,
+        ));
+        func.verify(table).expect("post-GVN verifies");
+        assert_eq!(
+            func.blocks[then_bb].term,
+            RTerm::Return(Some(obj1)),
+            "dead read-only indirect Deref must hand off to surviving return across NativeMap::Has"
+        );
+        assert!(dce::run_with(
+            &mut func,
+            table,
+            &dce::Options::default(),
+            &mut w,
+        ));
+        func.verify(table).expect("post-DCE verifies");
+        assert_eq!(
+            count_derefs(&func),
+            1,
+            "only one Deref must remain after DCE"
+        );
+    }
+
+    // 2. Positive Case 2 same-block for `needs_clone == true` (`CopyItem`): unconditional same-block
+    //    hand-off never hoists cloning out of a branch.
+    {
+        let mut b = builder(vec![env.ref_copy_item], env.copy_item_ty);
+        let entry = FuncBuilder::ENTRY;
+        let elem_ptr = b.param(env.ref_copy_item, O);
+        let obj1 = b.op(entry, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let _score = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let obj2 = b.op(entry, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let copied = b.op(entry, OpKind::Copy(obj2), env.copy_item_ty, O);
+        b.terminate(entry, RTerm::Return(Some(copied)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            table,
+            Some(&env.interns),
+            None,
+            &mut w,
+        ));
+        func.verify(table).expect("post-GVN verifies");
+        let copy_op = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(copied))
+            .expect("copied op");
+        assert_eq!(
+            copy_op.kind,
+            OpKind::Copy(obj1),
+            "same-block Case 2 hand-off for needs_clone struct must forward Copy(obj2) -> Copy(obj1)"
+        );
+    }
+}
+
+#[test]
+fn indirect_deref_cse_case2_inside_loop_with_borrow_as_str() {
+    use crate::jir::semantic::StandardOperation;
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+    let set_str_meta = NativeMapMeta {
+        map_ty: env.set_str_ty,
+        key_ty: env.owned_string_ty,
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: false,
+    };
+
+    // Positive Case 2 inside a loop body with `BorrowView -> NativeStrAsStr -> NativeMap::Has`:
+    // `obj1` is defined in `loop_hdr`, `then_bb` has single pred `loop_hdr` (same merge_epoch).
+    let mut b = builder(
+        vec![
+            env.ref_owned_item,
+            env.ref_set_str,
+            env.owned_item_ty,
+            env.bool_ty,
+        ],
+        env.owned_item_ty,
+    );
+    let entry = FuncBuilder::ENTRY;
+    let loop_hdr = b.block();
+    let then_bb = b.block();
+    let latch_bb = b.block();
+    let exit_bb = b.block();
+    let elem_ptr = b.param(env.ref_owned_item, O);
+    let set = b.param(env.ref_set_str, O);
+    let fallback = b.param(env.owned_item_ty, O);
+    let keep_going = b.param(env.bool_ty, O);
+
+    b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+    let obj1 = b.op(loop_hdr, OpKind::Deref(elem_ptr), env.owned_item_ty, O);
+    let id_ref = b.op(
+        loop_hdr,
+        OpKind::BorrowView {
+            root: Root::Value(obj1),
+            path: vec![Proj::Field {
+                field: 0,
+                ty: env.owned_string_ty,
+            }],
+            mutable: false,
+        },
+        env.ref_owned_string,
+        O,
+    );
+    let id_str = b.op(
+        loop_hdr,
+        OpKind::Call {
+            callee: env.as_str_callee,
+            args: vec![id_ref],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+        },
+        env.ref_str,
+        O,
+    );
+    let has = b.op(
+        loop_hdr,
+        OpKind::NativeMap(Box::new(NativeMapOp {
+            meta: set_str_meta,
+            action: NativeMapAction::Has {
+                map: set,
+                key: NativeMapKey::StrRef { val: id_str },
+            },
+        })),
+        env.bool_ty,
+        O,
+    );
+    b.terminate(
+        loop_hdr,
+        RTerm::Switch {
+            scrut: has,
+            scrut_ty: env.bool_ty,
+            cases: vec![SwitchCase::bare(1, then_bb)],
+            default: BlockTarget::bare(latch_bb),
+        },
+    );
+    let obj2 = b.op(then_bb, OpKind::Deref(elem_ptr), env.owned_item_ty, O);
+    b.terminate(then_bb, RTerm::Return(Some(obj2)));
+    b.terminate(
+        latch_bb,
+        RTerm::Switch {
+            scrut: keep_going,
+            scrut_ty: env.bool_ty,
+            cases: vec![SwitchCase::bare(1, loop_hdr)],
+            default: BlockTarget::bare(exit_bb),
+        },
+    );
+    b.terminate(exit_bb, RTerm::Return(Some(fallback)));
+
+    let mut func = b.finish();
+    func.verify(table).expect("pre-GVN verifies");
+    let mut w = Vec::new();
+    assert!(run_with_interns_and_effects(
+        &mut func,
+        table,
+        Some(&env.interns),
+        None,
+        &mut w,
+    ));
+    func.verify(table).expect("post-GVN verifies");
+    assert_eq!(
+        func.blocks[then_bb].term,
+        RTerm::Return(Some(obj1)),
+        "in-loop single-pred Case 2 hand-off must CSE obj2 to obj1"
+    );
+}
+
+#[test]
+fn indirect_deref_cse_fails_closed_on_cloning_mutation_and_clobbers() {
+    use mires_jir_ssa::repr::{
+        NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+    };
+
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+    let set_u32_meta = NativeMapMeta {
+        map_ty: env.set_u32_ty,
+        key_ty: env.u32_ty,
+        storage: NativeMapStorage::JsSet,
+        checks_hash_capacity: false,
+    };
+
+    // 1. Negative: `Copy` (`is_indirect && needs_clone`) struct where the second `Deref` is
+    //    mutated (`SetField`) across a conditional branch MUST NOT CSE / hoist cloning.
+    {
+        let mut b = builder(
+            vec![env.ref_copy_item, env.ref_set_u32, env.copy_item_ty],
+            env.copy_item_ty,
+        );
+        let entry = FuncBuilder::ENTRY;
+        let then_bb = b.block();
+        let else_bb = b.block();
+        let elem_ptr = b.param(env.ref_copy_item, O);
+        let set = b.param(env.ref_set_u32, O);
+        let fallback = b.param(env.copy_item_ty, O);
+
+        let obj1 = b.op(entry, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let key = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let has = b.op(
+            entry,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: set_u32_meta,
+                action: NativeMapAction::Has {
+                    map: set,
+                    key: NativeMapKey::Direct {
+                        val: key,
+                        is_bool: false,
+                    },
+                },
+            })),
+            env.bool_ty,
+            O,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: has,
+                scrut_ty: env.bool_ty,
+                cases: vec![SwitchCase::bare(1, then_bb)],
+                default: BlockTarget::bare(else_bb),
+            },
+        );
+        let obj2 = b.op(then_bb, OpKind::Deref(elem_ptr), env.copy_item_ty, O);
+        let c99 = b.op(
+            then_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            then_bb,
+            OpKind::SetField {
+                base: obj2,
+                variant: None,
+                field: 1,
+                v: c99,
+            },
+            O,
+        );
+        b.terminate(then_bb, RTerm::Return(Some(obj2)));
+        b.terminate(else_bb, RTerm::Return(Some(fallback)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "needs_clone indirect Deref mutated in conditional branch must NOT CSE across branch"
+        );
+        assert_eq!(func.blocks[then_bb].term, RTerm::Return(Some(obj2)));
+    }
+
+    // 2. Negative: both `Deref(ptr)` escape or are mutated (`let mut a = *p; let mut b = *p; a.x = 1;`)
+    //    MUST NEVER CSE (even for `!needs_clone`).
+    for (item_ty, ptr_ty) in [
+        (env.copy_item_ty, env.ref_copy_item),
+        (env.owned_item_ty, env.ref_owned_item),
+    ] {
+        let mut b = builder(vec![ptr_ty], env.u32_ty);
+        let entry = FuncBuilder::ENTRY;
+        let ptr = b.param(ptr_ty, O);
+        let a = b.op(entry, OpKind::Deref(ptr), item_ty, O);
+        let b_val = b.op(entry, OpKind::Deref(ptr), item_ty, O);
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::SetField {
+                base: a,
+                variant: None,
+                field: 1,
+                v: one,
+            },
+            O,
+        );
+        let score = b.op(
+            entry,
+            OpKind::Field {
+                base: b_val,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(score)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "mutated first Deref `a` must NEVER CSE with second Deref `b`"
+        );
+        let field_op = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(score))
+            .expect("score op");
+        assert_eq!(
+            field_op.kind,
+            OpKind::Field {
+                base: b_val,
+                variant: None,
+                field: 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn indirect_deref_cse_fails_closed_on_store_through_and_mutating_call() {
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+
+    // 1. Negative: intervening `StoreThrough` invalidates cached indirect `Deref`.
+    {
+        let mut b = builder(vec![env.mut_ref_owned_item, env.owned_item_ty], env.u32_ty);
+        let entry = FuncBuilder::ENTRY;
+        let mut_ptr = b.param(env.mut_ref_owned_item, O);
+        let replacement = b.param(env.owned_item_ty, O);
+        let obj1 = b.op(entry, OpKind::Deref(mut_ptr), env.owned_item_ty, O);
+        let s1 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: mut_ptr,
+                v: replacement,
+            },
+            O,
+        );
+        let obj2 = b.op(entry, OpKind::Deref(mut_ptr), env.owned_item_ty, O);
+        let s2 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj2,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s1,
+                r: s2,
+                ty: env.u32_ty,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "intervening StoreThrough must invalidate cached indirect Deref"
+        );
+        let s2_op = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(s2))
+            .expect("s2 op");
+        assert_eq!(
+            s2_op.kind,
+            OpKind::Field {
+                base: obj2,
+                variant: None,
+                field: 1,
+            }
+        );
+    }
+
+    // 2. Negative: intervening mutating `Call` invalidates cached indirect `Deref`.
+    {
+        let mut b = builder(vec![env.mut_ref_owned_item], env.u32_ty);
+        let entry = FuncBuilder::ENTRY;
+        let mut_ptr = b.param(env.mut_ref_owned_item, O);
+        let obj1 = b.op(entry, OpKind::Deref(mut_ptr), env.owned_item_ty, O);
+        let s1 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: env.opaque_callee,
+                args: vec![mut_ptr],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let obj2 = b.op(entry, OpKind::Deref(mut_ptr), env.owned_item_ty, O);
+        let s2 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj2,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s1,
+                r: s2,
+                ty: env.u32_ty,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "intervening mutating Call must invalidate cached indirect Deref"
+        );
+        let s2_op = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(s2))
+            .expect("s2 op");
+        assert_eq!(
+            s2_op.kind,
+            OpKind::Field {
+                base: obj2,
+                variant: None,
+                field: 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn indirect_deref_cse_fails_closed_on_live_alias_loop_header_and_double_handoff() {
+    let env = build_indirect_deref_test_env();
+    let table = &env.interns.types;
+
+    // 1. Negative: surviving immutable borrow alias `r1` from `obj1` read AFTER `obj2` is mutated
+    //    MUST block Case 2 hand-off.
+    {
+        let mut b = builder(vec![env.ref_owned_item], env.u32_ty);
+        let entry = FuncBuilder::ENTRY;
+        let ptr = b.param(env.ref_owned_item, O);
+        let obj1 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let r1 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(obj1),
+                path: vec![Proj::Field {
+                    field: 1,
+                    ty: env.u32_ty,
+                }],
+                mutable: false,
+            },
+            env.ref_u32,
+            O,
+        );
+        let obj2 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let c99 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::SetField {
+                base: obj2,
+                variant: None,
+                field: 1,
+                v: c99,
+            },
+            O,
+        );
+        let after = b.op(entry, OpKind::Deref(r1), env.u32_ty, O);
+        b.terminate(entry, RTerm::Return(Some(after)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "live BorrowView alias past obj2 must block Case 2 hand-off"
+        );
+    }
+
+    // 2. Negative: loop-outer `obj1` (entry) MUST NOT hand off via Case 2 to loop-inner escaping
+    //    `obj2` (even when the loop has no memory mutations so `LoadClearMode::None` preserves loads).
+    {
+        let mut b = builder(vec![env.ref_owned_item, env.bool_ty], env.owned_item_ty);
+        let entry = FuncBuilder::ENTRY;
+        let loop_hdr = b.block();
+        let exit_bb = b.block();
+        let ptr = b.param(env.ref_owned_item, O);
+        let keep_going = b.param(env.bool_ty, O);
+        let exit_val = b.block_param(exit_bb, env.owned_item_ty, O);
+
+        let obj1 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let _s1 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+        let obj2 = b.op(loop_hdr, OpKind::Deref(ptr), env.owned_item_ty, O);
+        b.terminate(
+            loop_hdr,
+            RTerm::Switch {
+                scrut: keep_going,
+                scrut_ty: env.bool_ty,
+                cases: vec![SwitchCase::bare(1, loop_hdr)],
+                default: BlockTarget::new(exit_bb, vec![obj2]),
+            },
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(exit_val)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(
+            !run_with_interns_and_effects(&mut func, table, Some(&env.interns), None, &mut w),
+            "Case 2 must never hand off an outer indirect Deref across a loop header"
+        );
+    }
+
+    // 3. Negative: double Case 2 hand-off (`obj1` hands off to `obj2`; escaping `obj3` MUST NOT
+    //    also alias `obj1`!).
+    {
+        let mut b = builder(vec![env.ref_owned_item], env.owned_item_ty);
+        let entry = FuncBuilder::ENTRY;
+        let ptr = b.param(env.ref_owned_item, O);
+        let obj1 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let _s1 = b.op(
+            entry,
+            OpKind::Field {
+                base: obj1,
+                variant: None,
+                field: 1,
+            },
+            env.u32_ty,
+            O,
+        );
+        let obj2 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let obj3 = b.op(entry, OpKind::Deref(ptr), env.owned_item_ty, O);
+        let c7 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 7,
+                width: IntWidth::W32,
+            }),
+            env.u32_ty,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::SetField {
+                base: obj2,
+                variant: None,
+                field: 1,
+                v: c7,
+            },
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(obj3)));
+
+        let mut func = b.finish();
+        func.verify(table).expect("pre-GVN verifies");
+        let mut w = Vec::new();
+        assert!(run_with_interns_and_effects(
+            &mut func,
+            table,
+            Some(&env.interns),
+            None,
+            &mut w,
+        ));
+        func.verify(table).expect("post-GVN verifies");
+        let set_base = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .find_map(|op| match op.kind {
+                OpKind::SetField { base, .. } => Some(base),
+                _ => None,
+            })
+            .expect("SetField op");
+        assert_eq!(set_base, obj1, "first escaping obj2 hands off to obj1");
+        assert_eq!(
+            func.blocks[entry].term,
+            RTerm::Return(Some(obj3)),
+            "second escaping obj3 must NOT also alias already-handed-off obj1"
+        );
+    }
+}

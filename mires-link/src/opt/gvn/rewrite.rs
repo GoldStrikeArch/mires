@@ -32,7 +32,8 @@ use super::key::{
 };
 use super::memory::{
     is_safe_ref_place, is_thin_indirect_borrow_ty, may_mutate_memory, normalize_place_path,
-    path_all_derefs_mutable, pure_cse_intrinsic_info, slice_elem_ty, DefsTable, PendingStores,
+    path_all_derefs_mutable, pure_cse_intrinsic_info, slice_elem_ty, DefsTable,
+    IndirectDerefRecord, IndirectReuseState, IndirectUseIndex, PendingStores,
 };
 use super::scoped::{ScopedDenseMap, ScopedMap};
 use super::{FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE, FLAG_WRITTEN};
@@ -138,6 +139,25 @@ pub(super) struct GvnState<'a> {
     pub(super) val_flags: IndexVec<ValueId, u8>,
     /// Local cells whose address is taken by `BorrowView`, `RawView`, or non-trivial `Drop`.
     pub(super) addr_taken_cells: IndexVec<CellId, bool>,
+    /// Lazy use-site index built only when `func` has at least two eligible indirect `Deref` ops.
+    pub(super) indirect_uses: Option<IndirectUseIndex>,
+    /// Audited metadata for recorded strictly read-only indirect `Deref` values.
+    pub(super) indirect_deref_info: BTreeMap<ValueId, IndirectDerefRecord>,
+    /// Function-wide (non-scoped) reuse state preventing Case 1 / Case 2 interference across
+    /// sibling dominator branches or repeated hand-offs of a consumed indirect `Deref`.
+    pub(super) indirect_deref_reuse: BTreeMap<ValueId, IndirectReuseState>,
+    /// Tagged-object indirect enum field values already shared by `LoadKey::IndirectObjectField`
+    /// CSE (must not later be handed off by an enclosing Case 2 indirect `Deref` hand-off).
+    pub(super) shared_indirect_objects: BTreeSet<ValueId>,
+    /// Interior indirect object values owned by a Case 2 handed-off `Deref` (must not later be
+    /// shared by `LoadKey::IndirectObjectField` CSE).
+    pub(super) handed_off_indirect_objects: BTreeSet<ValueId>,
+    /// Dominator-tree merge epoch: incremented on entering any multi-predecessor merge block or
+    /// `Invoke` unwind edge and restored on exit. Equal epochs prove every intermediate block from
+    /// `def_bb` to `bb` has a single reachable predecessor, so `bb` executes at most once per
+    /// dynamic execution of `def_bb`.
+    pub(super) merge_epoch: u32,
+    pub(super) next_merge_epoch: u32,
     pub(super) exprs: ScopedMap<ExprKey, ValueId>,
     pub(super) loads: ScopedMap<LoadKey, ValueId>,
     /// Pure (no-memory-read) 2-arm diamond merges surviving calls and stores in the dominator scope.
@@ -1454,7 +1474,11 @@ impl GvnState<'_> {
             };
             if let Some(&existing) = self.loads.get(&obj_key) {
                 let target = self.resolve_subst(existing);
-                if target != site.res && self.can_share_indirect_enum_field(func, target) {
+                if target != site.res
+                    && self.can_share_indirect_enum_field(func, target)
+                    && !self.handed_off_indirect_objects.contains(&target)
+                {
+                    self.shared_indirect_objects.insert(target);
                     self.record_subst(func, site.res, target);
                 }
             } else {

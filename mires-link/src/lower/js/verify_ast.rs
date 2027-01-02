@@ -3338,10 +3338,10 @@ fn is_compiler_local_temp(name: &str) -> bool {
     };
     for prefix in [
         "hp_", "hb_", "ho_", "hl_", "hw_", "ha_", "hc_", "hv_", "hi_", "hm_", "fn_", "lp_", "iv_",
-        "sb_", "so_", "gm_", "df_", "dp_", "dr_", "dd_", "dv_", "cp_si_", "cp_di_", "cp_or_",
-        "cp_p_", "cp_sb_", "cp_db_", "cp_ss_", "cp_se_", "cp_ds_", "cp_de_", "hz_", "he_", "sw",
-        "mc", "ms", "ta", "te", "to", "fp", "fa", "fl", "fr", "nl", "nr", "t", "s", "v", "p", "a",
-        "c", "k", "b", "e", "i", "l",
+        "gm_", "df_", "dp_", "dr_", "dd_", "dv_", "cp_si_", "cp_di_", "cp_or_", "cp_p_", "cp_sb_",
+        "cp_db_", "cp_ss_", "cp_se_", "cp_ds_", "cp_de_", "hz_", "he_", "sw", "mc", "ms", "ta",
+        "te", "to", "fp", "fa", "fl", "fr", "nl", "nr", "t", "s", "v", "p", "a", "c", "k", "b",
+        "e", "i", "l",
     ] {
         if let Some(digits) = stem.strip_prefix(prefix) {
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -6608,8 +6608,8 @@ mod tests {
     fn compiler_local_temp_covers_hoisted_prefixes_while_excluding_module_hc0() {
         for temp in [
             "$hp_0", "$hb_0", "$ho_0", "$hl_0", "$hw_0", "$ha_0", "$hc_0", "$hv_0", "$hi_0",
-            "$hm_0", "$fn_0", "$lp_0", "$iv_0", "$sb_0", "$so_0", "$gm_0", "$df_0", "$dp_0",
-            "$dr_0", "$dd_0", "$dv_0",
+            "$hm_0", "$fn_0", "$lp_0", "$iv_0", "$gm_0", "$df_0", "$dp_0", "$dr_0", "$dd_0",
+            "$dv_0",
         ] {
             assert!(
                 is_compiler_local_temp(temp),

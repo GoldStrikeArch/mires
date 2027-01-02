@@ -25,9 +25,9 @@ use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, EnumRepr, FieldIdx, IntWidth, JsShape, NominalAbi, PinnedBoundary,
-    PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeKind, TypeTable, TypeWalk,
-    VariantIdx,
+    AdtKind, AllocatorIdentity, EnumRepr, FieldIdx, FieldKey, IntWidth, JsShape, NominalAbi,
+    PinnedBoundary, PointerForm, RepresentationCandidate, SpecializedEnumRepr, TypeKind, TypeTable,
+    TypeWalk, VariantIdx,
 };
 
 use super::super::cfg::{mask, sign_extend, Cfg, DefUse};
@@ -3192,6 +3192,81 @@ fn is_pure_address_proj(table: &TypeTable, root_ty: TypeId, path: &[Proj]) -> bo
     }
 }
 
+/// Pure, zero-heap-read, zero-side-effect mutable `PointerForm::Slot` address projection
+/// (`&mut slice[i]`, `&mut arr[i]`, `&mut (*ptr).field` on a non-union thin struct ref, or
+/// transparent field retypes). Rejects `PointerForm::Thin` (which reads the array/object slot
+/// in JS), unions (whose mutable borrow clears sibling fields), and `str` (which detaches or
+/// converts to mutable bytes).
+fn is_pure_mut_slot_address_proj(
+    table: &TypeTable,
+    root_ty: TypeId,
+    path: &[Proj],
+    res_ty: TypeId,
+) -> bool {
+    let Some(res_desc) = peeled_desc(table, res_ty) else {
+        return false;
+    };
+    if res_desc.js.pointer_form() != Some(PointerForm::Slot) {
+        return false;
+    }
+    let Some(res_pt) = table.pointee(res_ty) else {
+        return false;
+    };
+    let is_str_or_union = |ty: TypeId| {
+        table.crosses_transparent_union(ty)
+            || matches!(
+                peeled_desc(table, ty).map(|d| &d.kind),
+                Some(
+                    TypeKind::Str
+                        | TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }
+                )
+            )
+    };
+    if table.is_indirect(res_pt) || is_str_or_union(res_pt) {
+        return false;
+    }
+    let Some(root_desc) = peeled_desc(table, root_ty) else {
+        return false;
+    };
+    if !matches!(
+        root_desc.kind,
+        TypeKind::Reference { .. } | TypeKind::RawPointer { .. }
+    ) {
+        return false;
+    }
+    let Some(root_pt) = table.pointee(root_ty) else {
+        return false;
+    };
+    if is_str_or_union(root_pt) {
+        return false;
+    }
+    match path {
+        [Proj::Deref] | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }] => true,
+        [Proj::Deref, rest @ ..]
+            if !rest.is_empty()
+                && resolve_transparent_field_projs(table, root_pt, rest).is_some() =>
+        {
+            true
+        }
+        [Proj::Deref, Proj::Field { ty, .. }] => {
+            !table.is_indirect(*ty)
+                && matches!(root_desc.kind, TypeKind::Reference { .. })
+                && matches!(root_desc.js.shape, JsShape::Pointer(PointerForm::Thin))
+                && matches!(
+                    peeled_desc(table, root_pt).map(|d| &d.kind),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    })
+                )
+        }
+        _ => false,
+    }
+}
+
 fn is_pure_local_array_view_path(func: &Func, path: &[Proj], moved: &BitSet<ValueId>) -> bool {
     match path {
         [] => true,
@@ -3850,29 +3925,43 @@ fn is_sinkable_pure_op(
         OpKind::BorrowView {
             root: Root::Value(v),
             path,
-            mutable: false,
+            mutable,
         }
         | OpKind::RawView {
             root: Root::Value(v),
             path,
-            mutable: false,
+            mutable,
         } => {
             let is_raw_view = matches!(op.kind, OpKind::RawView { .. });
-            let is_ptr_deref = func.values.get(*v).is_some_and(|d| {
-                is_pure_address_proj(table, d.ty, path)
-                    && matches!(
-                        peeled_desc(table, d.ty).map(|td| &td.kind),
-                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-                    )
-                    && (!is_raw_view || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
-            });
-            let is_immutable_local_arr_view = {
-                facts.local_scalar_array.contains(*v)
-                    && !facts.escaped_for_view.contains(*v)
-                    && !facts.moved.contains(*v)
-                    && is_pure_local_array_view_path(func, path, &facts.moved)
-            };
-            is_ptr_deref || is_immutable_local_arr_view
+            if *mutable {
+                func.values.get(*v).is_some_and(|d| {
+                    d.carrier == Carrier::Baseline
+                        && !facts.moved.contains(*v)
+                        && is_pure_mut_slot_address_proj(table, d.ty, path, res_def.ty)
+                        && (!is_raw_view
+                            || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
+                        && path
+                            .iter()
+                            .all(|p| !matches!(p, Proj::Index(idx) if facts.moved.contains(*idx)))
+                })
+            } else {
+                let is_ptr_deref = func.values.get(*v).is_some_and(|d| {
+                    is_pure_address_proj(table, d.ty, path)
+                        && matches!(
+                            peeled_desc(table, d.ty).map(|td| &td.kind),
+                            Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                        )
+                        && (!is_raw_view
+                            || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
+                });
+                let is_immutable_local_arr_view = {
+                    facts.local_scalar_array.contains(*v)
+                        && !facts.escaped_for_view.contains(*v)
+                        && !facts.moved.contains(*v)
+                        && is_pure_local_array_view_path(func, path, &facts.moved)
+                };
+                is_ptr_deref || is_immutable_local_arr_view
+            }
         }
         OpKind::Cast {
             kind: CastKind::Subtype | CastKind::IntToInt,
@@ -4120,22 +4209,34 @@ fn has_remat_view_candidate(func: &Func, table: &TypeTable) -> bool {
             if let OpKind::BorrowView {
                 root: Root::Value(v),
                 path,
-                mutable: false,
+                mutable,
             }
             | OpKind::RawView {
                 root: Root::Value(v),
                 path,
-                mutable: false,
+                mutable,
             } = &op.kind
             {
-                if func.values.get(*v).is_some_and(|d| {
+                let res_ty = func.values[res].ty;
+                if *mutable {
+                    let is_raw_view = matches!(op.kind, OpKind::RawView { .. });
+                    if multi_block
+                        && func.values.get(*v).is_some_and(|d| {
+                            is_pure_mut_slot_address_proj(table, d.ty, path, res_ty)
+                                && (!is_raw_view
+                                    || !is_thin_ref_raw_view_box(table, d.ty, path, res_ty))
+                        })
+                    {
+                        return true;
+                    }
+                } else if func.values.get(*v).is_some_and(|d| {
                     is_pure_address_proj(table, d.ty, path)
                         && matches!(
                             peeled_desc(table, d.ty).map(|td| &td.kind),
                             Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
                         )
                 }) && (multi_block
-                    || table.pointer_form(func.values[res].ty) == Some(PointerForm::Slot))
+                    || table.pointer_form(res_ty) == Some(PointerForm::Slot))
                 {
                     return true;
                 }
@@ -5249,18 +5350,26 @@ fn rematerialize_non_escaping_view_derefs(
     // outermost views run before any inner derived views. Note: `moved.contains(res)` is allowed
     // for Mode B (cloning fresh views before hot non-escaping reads while leaving `res` intact for
     // `sink_pure_ops_checked` to sink alongside its cold `Move(res)`), while Mode A (deleting
-    // `def_oi`) still strictly requires `!moved.contains(res)`.
-    let mut candidates: Vec<(ValueId, RBlockId, usize, ValueId, Vec<Proj>, bool)> = Vec::new();
+    // `def_oi`) still strictly requires `!moved.contains(res)` and `!is_mut`.
+    struct RematViewCand {
+        res: ValueId,
+        def_bb: RBlockId,
+        def_oi: usize,
+        root_v: ValueId,
+        path: Vec<Proj>,
+        res_moved: bool,
+        is_mut: bool,
+    }
+    let mut candidates: Vec<RematViewCand> = Vec::new();
     for &bb in &cfg.doms.rpo {
         for (op_idx, op) in func.blocks[bb].plain_ops.iter().enumerate() {
             let Some(res) = op.result else {
                 continue;
             };
-            if func
-                .values
-                .get(res)
-                .is_none_or(|d| d.carrier != Carrier::Baseline)
-            {
+            let Some(res_def) = func.values.get(res) else {
+                continue;
+            };
+            if res_def.carrier != Carrier::Baseline {
                 continue;
             }
             let res_moved = moved.contains(res);
@@ -5268,20 +5377,30 @@ fn rematerialize_non_escaping_view_derefs(
                 OpKind::BorrowView {
                     root: Root::Value(v),
                     path,
-                    mutable: false,
+                    mutable,
                 }
                 | OpKind::RawView {
                     root: Root::Value(v),
                     path,
-                    mutable: false,
+                    mutable,
                 } => {
+                    let is_raw_view = matches!(op.kind, OpKind::RawView { .. });
                     let root_ok = func.values.get(*v).is_some_and(|d| {
                         d.carrier == Carrier::Baseline
-                            && is_pure_address_proj(table, d.ty, path)
-                            && matches!(
-                                peeled_desc(table, d.ty).map(|td| &td.kind),
-                                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-                            )
+                            && if *mutable {
+                                is_pure_mut_slot_address_proj(table, d.ty, path, res_def.ty)
+                                    && (!is_raw_view
+                                        || !is_thin_ref_raw_view_box(table, d.ty, path, res_def.ty))
+                            } else {
+                                is_pure_address_proj(table, d.ty, path)
+                                    && matches!(
+                                        peeled_desc(table, d.ty).map(|td| &td.kind),
+                                        Some(
+                                            TypeKind::Reference { .. }
+                                                | TypeKind::RawPointer { .. }
+                                        )
+                                    )
+                            }
                     }) && !moved.contains(*v);
                     let path_ok = path.iter().all(|p| match p {
                         Proj::Index(idx) => {
@@ -5293,7 +5412,15 @@ fn rematerialize_non_escaping_view_derefs(
                         _ => true,
                     });
                     if root_ok && path_ok {
-                        candidates.push((res, bb, op_idx, *v, path.clone(), res_moved));
+                        candidates.push(RematViewCand {
+                            res,
+                            def_bb: bb,
+                            def_oi: op_idx,
+                            root_v: *v,
+                            path: path.clone(),
+                            res_moved,
+                            is_mut: *mutable,
+                        });
                     }
                 }
                 _ => {}
@@ -5310,8 +5437,8 @@ fn rematerialize_non_escaping_view_derefs(
         IndexVec::from_elem(Vec::new(), n_vals);
     let mut used_in_unreach: BitSet<ValueId> = BitSet::with_capacity(n_vals);
     let mut is_cand: BitSet<ValueId> = BitSet::with_capacity(n_vals);
-    for &(v, ..) in &candidates {
-        is_cand.insert(v);
+    for cand in &candidates {
+        is_cand.insert(cand.res);
     }
     for (bb, block) in func.blocks.iter_enumerated() {
         let reachable = cfg.doms.is_reachable(bb);
@@ -5348,6 +5475,7 @@ fn rematerialize_non_escaping_view_derefs(
         combined_path: Vec<Proj>,
         leaf_ptr_ty: TypeId,
         is_raw: bool,
+        is_mut: bool,
         leaf_kind: RematLeafKind,
         reuse_val: Option<ValueId>,
     }
@@ -5373,7 +5501,16 @@ fn rematerialize_non_escaping_view_derefs(
     let mut per_block_edits: BTreeMap<RBlockId, Vec<RematEdit>> = BTreeMap::new();
     let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
 
-    for (v, def_bb, def_oi, root_v, base_path, res_moved) in candidates {
+    for cand in candidates {
+        let RematViewCand {
+            res: v,
+            def_bb,
+            def_oi,
+            root_v,
+            path: base_path,
+            res_moved,
+            is_mut,
+        } = cand;
         if used_in_unreach.contains(v) || claimed_ops.contains(&(def_bb, def_oi)) {
             continue;
         }
@@ -5382,7 +5519,7 @@ fn rematerialize_non_escaping_view_derefs(
             continue;
         };
         let root_ty = func.values[root_v].ty;
-        let can_neutralize = !table.needs_clone(root_ty);
+        let can_neutralize = !is_mut && !table.needs_clone(root_ty);
 
         let mut direct_derefs: Vec<RematLeaf> = Vec::new();
         let mut derived_subtrees: Vec<DerivedDerefSubtree> = Vec::new();
@@ -5544,7 +5681,8 @@ fn rematerialize_non_escaping_view_derefs(
         // `BorrowView(slice, [Deref, Index(i)])`) adjacent to each of their `1..=4` `Deref` uses
         // so `fuse.rs` emits `slice.$b[slice.$o + i]` directly with zero `{ $b, $o }` allocation.
         if escape_bbs.is_empty() {
-            if !res_moved
+            if !is_mut
+                && !res_moved
                 && derived_subtrees.is_empty()
                 && table.pointer_form(v_ty) == Some(PointerForm::Slot)
                 && !direct_derefs.is_empty()
@@ -5604,6 +5742,7 @@ fn rematerialize_non_escaping_view_derefs(
                                     combined_path: base_path.clone(),
                                     leaf_ptr_ty: leaf.leaf_ptr_ty,
                                     is_raw,
+                                    is_mut: false,
                                     leaf_kind: leaf.leaf_kind,
                                     reuse_val: (idx == 0).then_some(v),
                                 }),
@@ -5736,6 +5875,7 @@ fn rematerialize_non_escaping_view_derefs(
                     combined_path,
                     leaf_ptr_ty: leaf.leaf_ptr_ty,
                     is_raw,
+                    is_mut,
                     leaf_kind: leaf.leaf_kind,
                     reuse_val: None,
                 }));
@@ -5784,13 +5924,13 @@ fn rematerialize_non_escaping_view_derefs(
                         OpKind::RawView {
                             root: Root::Value(s.root_v),
                             path: s.combined_path,
-                            mutable: false,
+                            mutable: s.is_mut,
                         }
                     } else {
                         OpKind::BorrowView {
                             root: Root::Value(s.root_v),
                             path: s.combined_path,
-                            mutable: false,
+                            mutable: s.is_mut,
                         }
                     };
                     match s.leaf_kind {
@@ -8813,6 +8953,2466 @@ fn promote_as_str_only_string_cells(func: &mut FuncMut<'_>, table: &TypeTable, c
     true
 }
 
+#[derive(Clone, Copy)]
+struct NullNicheOptInfo {
+    none_v: u32,
+    some_v: u32,
+    none_discr: i128,
+    some_discr: i128,
+    payload_ty: TypeId,
+}
+
+fn inspect_null_niche_opt(table: &TypeTable, ty: TypeId) -> Option<NullNicheOptInfo> {
+    let desc = table.get(ty)?;
+    if desc.js.transparent.is_some() || desc.js.crosses_transparent_union || desc.js.is_indirect {
+        return None;
+    }
+    let Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+        none_variant,
+        some_variant,
+    })) = table.enum_repr(ty)
+    else {
+        return None;
+    };
+    let variants = table.variants(ty);
+    if variants.len() != 2 {
+        return None;
+    }
+    let nv = variants.get(none_variant.as_usize())?;
+    let sv = variants.get(some_variant.as_usize())?;
+    if !nv.fields.is_empty() || sv.fields.len() != 1 {
+        return None;
+    }
+    let payload_ty = sv.fields.get(FieldIdx(0))?.ty;
+    Some(NullNicheOptInfo {
+        none_v: none_variant.as_u32(),
+        some_v: some_variant.as_u32(),
+        none_discr: nv.logical_discr,
+        some_discr: sv.logical_discr,
+        payload_ty,
+    })
+}
+
+fn is_null_niche_opt_shared_ref(
+    table: &TypeTable,
+    ty: TypeId,
+) -> Option<(NullNicheOptInfo, TypeId, TypeId)> {
+    let info = inspect_null_niche_opt(table, ty)?;
+    let ref_ty = info.payload_ty;
+    let ref_desc = table.get(ref_ty)?;
+    if ref_desc.js.transparent.is_some() || ref_desc.js.crosses_transparent_union {
+        return None;
+    }
+    let TypeKind::Reference {
+        pointee: elem_ty,
+        mutable: false,
+    } = ref_desc.kind
+    else {
+        return None;
+    };
+    if table.is_indirect(elem_ty) {
+        return None;
+    }
+    Some((info, ref_ty, elem_ty))
+}
+
+/// Fast pre-`Cfg` trigger for [`promote_null_niche_opt_ref_from_elem_load`] and
+/// [`promote_null_niche_opt_field_ref`].
+fn has_null_niche_opt_ref_merge_candidate(func: &Func, table: &TypeTable) -> bool {
+    if func.blocks.len() <= 1 {
+        return false;
+    }
+    func.blocks.iter().skip(1).any(|b| {
+        b.params.iter().any(|&p| {
+            let def = func.values[p];
+            def.carrier == Carrier::Baseline
+                && is_null_niche_opt_shared_ref(table, def.ty).is_some()
+        })
+    })
+}
+
+fn peel_value_copy_move(func: &Func, idx: &PtrMergeUseIndex, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some((bb, oi)) = idx.def_plain[v] else {
+            break;
+        };
+        match func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Copy(src) | OpKind::Move(src) => v = src,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn peel_ref_copy_move_subtype(func: &Func, idx: &PtrMergeUseIndex, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some((bb, oi)) = idx.def_plain[v] else {
+            break;
+        };
+        match func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Copy(src)
+            | OpKind::Move(src)
+            | OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => v = src,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn peel_slot_ptr_alias_idx(
+    func: &Func,
+    table: &TypeTable,
+    idx: &PtrMergeUseIndex,
+    mut v: ValueId,
+) -> ValueId {
+    for _ in 0..8 {
+        let Some((bb, oi)) = idx.def_plain[v] else {
+            break;
+        };
+        match &func.blocks[bb].plain_ops[oi].kind {
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype,
+                v: src,
+                from,
+                to,
+            } if table.pointee(*from).is_some() && table.pointee(*from) == table.pointee(*to) => {
+                v = *src;
+            }
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: src,
+                from,
+                to,
+            } if table.pointer_form(table.peeled(*from)) == Some(PointerForm::Slot)
+                && table.pointer_form(table.peeled(*to)) == Some(PointerForm::Slot)
+                && table.pointee(table.peeled(*from)).is_some()
+                && table.pointee(table.peeled(*from)) == table.pointee(table.peeled(*to)) =>
+            {
+                v = *src;
+            }
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } if matches!(path.as_slice(), [Proj::Deref]) => v = *src,
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Returns `Some(is_const)` when `arg` (through `Copy`/`Move` aliases) constructs the `none_v`
+/// variant of `enum_ty` with 0 fields.
+fn match_opt_none_arg(
+    func: &Func,
+    idx: &PtrMergeUseIndex,
+    arg: ValueId,
+    enum_ty: TypeId,
+    none_v: u32,
+) -> Option<bool> {
+    let peeled = peel_value_copy_move(func, idx, arg);
+    let (bb, oi) = idx.def_plain[peeled]?;
+    match &func.blocks[bb].plain_ops[oi].kind {
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field: None,
+            fields,
+        } if *ty == enum_ty && *variant == none_v && fields.is_empty() => Some(false),
+        OpKind::Const(ConstTree::Variant { variant, fields })
+            if func.values[peeled].ty == enum_ty
+                && variant.as_u32() == none_v
+                && fields.is_empty() =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the single payload `ValueId` when `arg` (through `Copy`/`Move` aliases) constructs
+/// `Aggregate { ty: enum_ty, variant: some_v, active_field: None, fields: [payload] }`.
+fn match_opt_some_arg(
+    func: &Func,
+    idx: &PtrMergeUseIndex,
+    arg: ValueId,
+    enum_ty: TypeId,
+    some_v: u32,
+) -> Option<ValueId> {
+    let peeled = peel_value_copy_move(func, idx, arg);
+    let (bb, oi) = idx.def_plain[peeled]?;
+    match &func.blocks[bb].plain_ops[oi].kind {
+        OpKind::Aggregate {
+            ty,
+            variant,
+            active_field: None,
+            fields,
+        } if *ty == enum_ty && *variant == some_v && fields.len() == 1 => Some(fields[0]),
+        _ => None,
+    }
+}
+
+fn collect_block_edge_targets(
+    func: &Func,
+    pred_bb: RBlockId,
+    target_bb: RBlockId,
+    target_pos: usize,
+) -> Option<Vec<(usize, ValueId)>> {
+    let mut out = Vec::new();
+    let mut edge_idx = 0usize;
+    let mut ok = true;
+    func.blocks[pred_bb].term.for_each_target(|t| {
+        if t.block == target_bb {
+            if let Some(&arg) = t.args.get(target_pos) {
+                out.push((edge_idx, arg));
+            } else {
+                ok = false;
+            }
+        }
+        edge_idx += 1;
+    });
+    (ok && !out.is_empty()).then_some(out)
+}
+
+fn value_dominates_block_end(
+    func: &Func,
+    cfg: &Cfg,
+    idx: &PtrMergeUseIndex,
+    v: ValueId,
+    bb: RBlockId,
+) -> bool {
+    if let Some((def_bb, _)) = idx.param_def[v] {
+        return def_bb == bb || cfg.doms.dominates(def_bb, bb);
+    }
+    if let Some((def_bb, _)) = idx.def_plain[v] {
+        return def_bb == bb || cfg.doms.dominates(def_bb, bb);
+    }
+    if let Some(inv_bb) = idx.def_invoke_bb[v] {
+        if let RTerm::Invoke { normal, .. } = &func.blocks[inv_bb].term {
+            return normal.block == bb || cfg.doms.dominates(normal.block, bb);
+        }
+    }
+    false
+}
+
+/// Generalized dominance-bounded path check: returns `true` iff every CFG path from
+/// `(from_bb, from_after_idx)` to `(to_bb, to_before_idx)` stays dominated by `from_bb`, never
+/// re-enters `to_bb`, executes no `Invoke` on `from_bb` or intermediate blocks, and satisfies
+/// `op_ok` for every op on every such path.
+fn no_clobber_between(
+    func: &Func,
+    cfg: &Cfg,
+    from_bb: RBlockId,
+    from_after_idx: usize,
+    to_bb: RBlockId,
+    to_before_idx: usize,
+    op_ok: impl Fn(&Op) -> bool,
+) -> bool {
+    if !cfg.doms.dominates(from_bb, to_bb) {
+        return false;
+    }
+    if from_bb == to_bb {
+        if from_after_idx > to_before_idx {
+            return false;
+        }
+        return func.blocks[from_bb].plain_ops[from_after_idx..to_before_idx]
+            .iter()
+            .all(&op_ok);
+    }
+    if func.blocks[from_bb].invoke_op().is_some()
+        || !func.blocks[from_bb].plain_ops[from_after_idx..]
+            .iter()
+            .all(&op_ok)
+    {
+        return false;
+    }
+    if !func.blocks[to_bb].plain_ops[..to_before_idx]
+        .iter()
+        .all(&op_ok)
+    {
+        return false;
+    }
+    let mut visited: BitSet<RBlockId> = BitSet::with_capacity(func.blocks.len());
+    let mut work: Vec<RBlockId> = Vec::new();
+    for pred in cfg.reachable_preds(to_bb) {
+        if pred == from_bb {
+            continue;
+        }
+        if pred == to_bb || !cfg.doms.dominates(from_bb, pred) {
+            return false;
+        }
+        if visited.insert(pred) {
+            work.push(pred);
+        }
+    }
+    while let Some(mid) = work.pop() {
+        if func.blocks[mid].invoke_op().is_some() || !func.blocks[mid].plain_ops.iter().all(&op_ok)
+        {
+            return false;
+        }
+        for pred in cfg.reachable_preds(mid) {
+            if pred == from_bb {
+                continue;
+            }
+            if pred == to_bb || !cfg.doms.dominates(from_bb, pred) {
+                return false;
+            }
+            if visited.insert(pred) {
+                work.push(pred);
+            }
+        }
+    }
+    true
+}
+
+/// Deletes newly dead zero-use pure ops reachable backward from `seeds` and compacts `raw.values`
+/// so orphaned `BorrowView`/`Aggregate` defs collapse before downstream sinking passes run.
+fn sweep_dead_pure_defs(raw: &mut Func, seeds: &[ValueId]) {
+    if seeds.is_empty() {
+        return;
+    }
+    let n_vals = raw.values.len();
+    let mut use_count: IndexVec<ValueId, u32> = IndexVec::from_elem(0, n_vals);
+    let mut def_plain: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+        IndexVec::from_elem(None, n_vals);
+    for (bb, block) in raw.blocks.iter_enumerated() {
+        for (oi, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                def_plain[res] = Some((bb, oi));
+            }
+            op.kind.for_each_use(|u| {
+                if let Some(c) = use_count.get_mut(u) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+        if let Some(inv) = block.invoke_op() {
+            inv.kind.for_each_use(|u| {
+                if let Some(c) = use_count.get_mut(u) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(|u| {
+            if let Some(c) = use_count.get_mut(u) {
+                *c = c.saturating_add(1);
+            }
+        });
+    }
+
+    let mut work: Vec<ValueId> = seeds.to_vec();
+    let mut dead_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    while let Some(v) = work.pop() {
+        if use_count.get(v).copied() != Some(0) {
+            continue;
+        }
+        let Some((bb, oi)) = def_plain.get(v).copied().flatten() else {
+            continue;
+        };
+        let is_pure = matches!(
+            raw.blocks[bb].plain_ops[oi].kind,
+            OpKind::Aggregate { .. }
+                | OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Field { .. }
+                | OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PtrToPtr,
+                    ..
+                }
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::RawView { mutable: false, .. }
+        );
+        if !is_pure || !dead_ops.insert((bb, oi)) {
+            continue;
+        }
+        raw.blocks[bb].plain_ops[oi].kind.for_each_use(|u| {
+            if let Some(c) = use_count.get_mut(u) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    work.push(u);
+                }
+            }
+        });
+    }
+    if dead_ops.is_empty() {
+        return;
+    }
+    let mut per_block: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+    for (bb, oi) in dead_ops {
+        per_block.entry(bb).or_default().push(oi);
+    }
+    for (bb, mut ois) in per_block {
+        ois.sort_unstable_by(|a, b| b.cmp(a));
+        for oi in ois {
+            raw.blocks[bb].plain_ops.remove(oi);
+        }
+    }
+    crate::opt::dce::cleanup::compact_values(raw);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum ElemLoadPtrKey {
+    Val(ValueId),
+    Offset(ValueId, ValueId, TypeId),
+    IndexView(ValueId, ValueId, TypeId),
+    ConstIndexView(ValueId, u64, bool, TypeId),
+}
+
+struct ElemLoadCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    cfg: &'a Cfg,
+    idx: PtrMergeUseIndex,
+    unaddressed_cells: BitSet<CellId>,
+    elem_derefs: BTreeMap<ElemLoadPtrKey, Vec<(ValueId, RBlockId, usize)>>,
+}
+
+impl<'a> ElemLoadCtx<'a> {
+    fn build(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: Option<&'a Interns>,
+        cfg: &'a Cfg,
+    ) -> Self {
+        let idx = PtrMergeUseIndex::build(func);
+        let mut unaddressed_cells: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+        for c in func.cells.indices() {
+            unaddressed_cells.insert(c);
+        }
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } = op.kind
+                {
+                    unaddressed_cells.remove(c);
+                }
+            }
+        }
+        let mut ctx = Self {
+            func,
+            table,
+            interns,
+            cfg,
+            idx,
+            unaddressed_cells,
+            elem_derefs: BTreeMap::new(),
+        };
+        for &bb in &cfg.doms.rpo {
+            for (oi, op) in func.blocks[bb].plain_ops.iter().enumerate() {
+                if let OpKind::Deref(ptr) = op.kind {
+                    if let Some(res) = op.result {
+                        let def = func.values[res];
+                        if def.carrier == Carrier::Baseline
+                            && !ctx.idx.moved.contains(res)
+                            && !table.needs_clone(def.ty)
+                            && inspect_null_niche_opt(table, def.ty).is_some()
+                        {
+                            let key = ctx.ptr_key(ptr);
+                            ctx.elem_derefs.entry(key).or_default().push((res, bb, oi));
+                        }
+                    }
+                }
+            }
+        }
+        ctx
+    }
+
+    fn ptr_key(&self, v: ValueId) -> ElemLoadPtrKey {
+        let p = peel_slot_ptr_alias_idx(self.func, self.table, &self.idx, v);
+        if let Some((bb, oi)) = self.idx.def_plain[p] {
+            let op = &self.func.blocks[bb].plain_ops[oi];
+            if let Some((l, r)) = extract_ptr_offset_args(&op.kind, self.interns) {
+                let p_ty = self.func.values[p].ty;
+                if self.table.pointer_form(self.table.peeled(p_ty)) == Some(PointerForm::Slot) {
+                    if let Some(pt) = self.table.pointee(p_ty) {
+                        let pl = peel_slot_ptr_alias_idx(self.func, self.table, &self.idx, l);
+                        return ElemLoadPtrKey::Offset(pl, r, pt);
+                    }
+                }
+            }
+            if let OpKind::BorrowView {
+                root: Root::Value(base),
+                path,
+                mutable: false,
+            } = &op.kind
+            {
+                if let Some(pt) = self.table.pointee(self.func.values[p].ty) {
+                    let pb = peel_slot_ptr_alias_idx(self.func, self.table, &self.idx, *base);
+                    match path.as_slice() {
+                        [Proj::Deref, Proj::Index(i)] => {
+                            return ElemLoadPtrKey::IndexView(pb, *i, pt);
+                        }
+                        [Proj::Deref, Proj::ConstantIndex {
+                            offset,
+                            from_end,
+                            min_length: _,
+                        }] => {
+                            return ElemLoadPtrKey::ConstIndexView(pb, *offset, *from_end, pt);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ElemLoadPtrKey::Val(p)
+    }
+
+    fn op_may_clobber(&self, e_val_ty: TypeId, op: &Op) -> bool {
+        op_may_clobber_elem_load(
+            self.func,
+            self.table,
+            self.interns,
+            &self.idx,
+            &self.unaddressed_cells,
+            e_val_ty,
+            op,
+        )
+    }
+}
+
+fn is_scalar_or_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = peeled_desc(table, ty) else {
+        return false;
+    };
+    !desc.js.crosses_transparent_union
+        && matches!(
+            desc.kind,
+            TypeKind::Integer { .. }
+                | TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Float(_)
+                | TypeKind::Reference { .. }
+                | TypeKind::RawPointer { .. }
+        )
+}
+
+fn is_disjoint_named_struct_field_path(
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    root_ty: TypeId,
+    path: &[Proj],
+    e_val_ty: TypeId,
+) -> bool {
+    let (mut cur_ty, rest) = match path {
+        [Proj::Deref, rest @ ..] => {
+            let Some(pt) = table.pointee(root_ty) else {
+                return false;
+            };
+            (pt, rest)
+        }
+        other => (root_ty, other),
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut saw_named_struct_field = false;
+    for proj in rest {
+        let Proj::Field { field, ty } = *proj else {
+            return false;
+        };
+        let Some(cur_desc) = table.get(cur_ty) else {
+            return false;
+        };
+        if cur_desc.js.crosses_transparent_union {
+            return false;
+        }
+        if let Some(tf) = cur_desc.js.transparent {
+            if tf.field != FieldIdx(field) || tf.ty != ty {
+                return false;
+            }
+            cur_ty = ty;
+            continue;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &cur_desc.kind
+        else {
+            return false;
+        };
+        let Some(fd) = fields.get(FieldIdx(field)) else {
+            return false;
+        };
+        if fd.ty != ty {
+            return false;
+        }
+        let FieldKey::Name(name_id) = fd.key else {
+            return false;
+        };
+        if interns
+            .and_then(|i| i.str(name_id))
+            .is_some_and(|s| matches!(s, "__proto__" | "length" | "$b" | "$o" | "$l"))
+        {
+            return false;
+        }
+        saw_named_struct_field = true;
+        cur_ty = ty;
+    }
+    saw_named_struct_field
+        && table.peeled(cur_ty) != table.peeled(e_val_ty)
+        && is_scalar_or_ptr_ty(table, cur_ty)
+}
+
+fn op_may_clobber_elem_load(
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    idx: &PtrMergeUseIndex,
+    unaddressed_cells: &BitSet<CellId>,
+    e_val_ty: TypeId,
+    op: &Op,
+) -> bool {
+    match &op.kind {
+        OpKind::BorrowView {
+            root,
+            path,
+            mutable: true,
+        }
+        | OpKind::RawView {
+            root,
+            path,
+            mutable: true,
+        } => {
+            let root_ty = match *root {
+                Root::Value(v) => func.values[v].ty,
+                Root::Cell(c) => func.cells[c].ty,
+            };
+            let touches_union = |ty: TypeId| {
+                table.crosses_transparent_union(ty)
+                    || matches!(
+                        peeled_desc(table, ty).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Adt {
+                                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                                ..
+                            } | TypeKind::Opaque
+                        )
+                    )
+            };
+            if touches_union(root_ty)
+                || table.pointee(root_ty).is_some_and(touches_union)
+                || op.result.is_some_and(|r| {
+                    let rt = func.values[r].ty;
+                    touches_union(rt) || table.pointee(rt).is_some_and(touches_union)
+                })
+            {
+                return true;
+            }
+            path.iter()
+                .any(|p| matches!(p, Proj::Field { ty, .. } if touches_union(*ty)))
+        }
+        OpKind::CellAlloc(_) => false,
+        OpKind::CellStore { cell, .. } => !unaddressed_cells.contains(*cell),
+        OpKind::SetField {
+            base,
+            variant: None,
+            field,
+            v,
+        } => !is_disjoint_named_struct_field_path(
+            table,
+            interns,
+            func.values[*base].ty,
+            &[Proj::Field {
+                field: *field,
+                ty: func.values[*v].ty,
+            }],
+            e_val_ty,
+        ),
+        OpKind::StoreThrough { ptr, .. } => {
+            let peeled_ptr = peel_ref_copy_move_subtype(func, idx, *ptr);
+            let Some((def_bb, def_oi)) = idx.def_plain[peeled_ptr] else {
+                return true;
+            };
+            match &func.blocks[def_bb].plain_ops[def_oi].kind {
+                OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    mutable: true,
+                } => !is_disjoint_named_struct_field_path(
+                    table,
+                    interns,
+                    func.values[*base].ty,
+                    path,
+                    e_val_ty,
+                ),
+                _ => true,
+            }
+        }
+        OpKind::Call { args, .. } => {
+            if !op.kind.effects().may_mutate_memory() {
+                return false;
+            }
+            if let &[recv] = args.as_slice() {
+                if let Some(pt) = table.pointee(func.values[recv].ty) {
+                    if is_readonly_rc_or_native_rc_deref(func, table, op, recv, pt) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        OpKind::Intrinsic { name, args, .. } => {
+            let Some(res) = op.result else {
+                return true;
+            };
+            !is_sinkable_pure_intrinsic(func, table, interns, *name, args, func.values[res].ty)
+        }
+        _ => op.kind.effects().may_mutate_memory(),
+    }
+}
+
+struct OptRefFieldUnwrapPlan {
+    field_val: ValueId,
+    h_base: ValueId,
+    f_aliases: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    derefs: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    borrows: Vec<(RBlockId, usize, ValueId, ValueId, Vec<Proj>)>,
+    rc_derefs: Vec<(RBlockId, usize, ValueId, TypeId)>,
+    f_dead_drops: Vec<(RBlockId, usize)>,
+    clobber_sites: Vec<(RBlockId, usize)>,
+}
+
+struct OptRefElemMemberPlan {
+    merge_bb: RBlockId,
+    orig_param: ValueId,
+    h_aliases: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    h_dead_drops: Vec<(RBlockId, usize)>,
+    field_unwraps: Vec<OptRefFieldUnwrapPlan>,
+    internal_edge_src_bbs: Vec<RBlockId>,
+}
+
+struct AuditedOptRefElemMember {
+    plan: OptRefElemMemberPlan,
+    aliases: BTreeSet<ValueId>,
+    claimed_ops: Vec<(RBlockId, usize)>,
+}
+
+enum OptRefElemEdgePlan {
+    None { is_const: bool },
+    SomeVal(ValueId),
+}
+
+struct OptEdgeRewrite<P> {
+    pred_bb: RBlockId,
+    target_idx: usize,
+    target_bb: RBlockId,
+    param_pos: usize,
+    orig_arg: ValueId,
+    plan: P,
+}
+
+struct PlannedOptGroup<G> {
+    plan: G,
+    params: BTreeSet<(RBlockId, usize)>,
+    claimed_ops: BTreeSet<(RBlockId, usize)>,
+}
+
+struct OptRefElemGroupPlan {
+    e_val_ty: TypeId,
+    elem_ty: TypeId,
+    none_v: u32,
+    some_v: u32,
+    members: Vec<OptRefElemMemberPlan>,
+    boundary_edges: Vec<OptEdgeRewrite<OptRefElemEdgePlan>>,
+}
+
+fn audit_opt_ref_projected_borrow(
+    ctx: &ElemLoadCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    bv_res: ValueId,
+    elem_ty: TypeId,
+    rest: &[Proj],
+    clobber_sites: &mut Vec<(RBlockId, usize)>,
+) -> bool {
+    let bv_def = ctx.func.values[bv_res];
+    if bv_def.carrier != Carrier::Baseline || ctx.idx.moved.contains(bv_res) {
+        return false;
+    }
+    if !rest
+        .iter()
+        .all(|p| matches!(p, Proj::Field { .. } | Proj::Downcast { .. }))
+    {
+        return false;
+    }
+    let Some(bv_pointee) = ctx.table.pointee(bv_def.ty) else {
+        return false;
+    };
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    let mut work: Vec<ValueId> = vec![bv_res];
+    seen.insert(bv_res);
+    let mut has_rc_deref = false;
+
+    while let Some(cur) = work.pop() {
+        if ctx.idx.non_edge_term_uses.contains(cur) || !ctx.idx.edge_arg_targets[cur].is_empty() {
+            return false;
+        }
+        for &(u_bb, u_oi) in &ctx.idx.op_uses[cur] {
+            if !ctx.cfg.doms.is_reachable(u_bb)
+                || u_oi >= ctx.func.blocks[u_bb].plain_ops.len()
+                || claimed_ops.contains(&(u_bb, u_oi))
+            {
+                return false;
+            }
+            let u_op = &ctx.func.blocks[u_bb].plain_ops[u_oi];
+            match &u_op.kind {
+                OpKind::Deref(p) if *p == cur => {
+                    if u_op.result.is_none() {
+                        return false;
+                    }
+                    clobber_sites.push((u_bb, u_oi));
+                }
+                _ if is_readonly_rc_or_native_rc_deref(
+                    ctx.func, ctx.table, u_op, cur, bv_pointee,
+                ) =>
+                {
+                    has_rc_deref = true;
+                    clobber_sites.push((u_bb, u_oi));
+                }
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src == cur => {
+                    let Some(res) = u_op.result else {
+                        return false;
+                    };
+                    if ctx.func.values[res].carrier != Carrier::Baseline
+                        || ctx.table.pointee(ctx.func.values[res].ty) != Some(bv_pointee)
+                        || seen.len() >= 16
+                    {
+                        return false;
+                    }
+                    if seen.insert(res) {
+                        work.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue: DropGlue::None,
+                } if *r == cur && path.is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+
+    !has_rc_deref
+        || rest.is_empty()
+        || resolve_transparent_field_projs(ctx.table, elem_ty, rest).is_some()
+}
+
+fn audit_opt_ref_field_unwrap(
+    ctx: &ElemLoadCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    local_claimed: &mut BTreeSet<(RBlockId, usize)>,
+    h_base: ValueId,
+    field_val: ValueId,
+    elem_ty: TypeId,
+) -> Option<OptRefFieldUnwrapPlan> {
+    let mut plan = OptRefFieldUnwrapPlan {
+        field_val,
+        h_base,
+        f_aliases: Vec::new(),
+        derefs: Vec::new(),
+        borrows: Vec::new(),
+        rc_derefs: Vec::new(),
+        f_dead_drops: Vec::new(),
+        clobber_sites: Vec::new(),
+    };
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
+    let mut work: Vec<ValueId> = vec![field_val];
+    seen.insert(field_val);
+
+    while let Some(cur) = work.pop() {
+        if ctx.idx.non_edge_term_uses.contains(cur) || !ctx.idx.edge_arg_targets[cur].is_empty() {
+            return None;
+        }
+        let cur_ref_ty = ctx.func.values[cur].ty;
+        for &(u_bb, u_oi) in &ctx.idx.op_uses[cur] {
+            if !ctx.cfg.doms.is_reachable(u_bb)
+                || u_oi >= ctx.func.blocks[u_bb].plain_ops.len()
+                || claimed_ops.contains(&(u_bb, u_oi))
+                || local_claimed.contains(&(u_bb, u_oi))
+            {
+                return None;
+            }
+            let u_op = &ctx.func.blocks[u_bb].plain_ops[u_oi];
+            match &u_op.kind {
+                OpKind::Deref(p) if *p == cur => {
+                    let res = u_op.result?;
+                    let r_def = ctx.func.values[res];
+                    if r_def.ty != elem_ty || r_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    plan.derefs.push((u_bb, u_oi, res, cur));
+                    plan.clobber_sites.push((u_bb, u_oi));
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    mutable: false,
+                } if *r == cur
+                    && !path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                {
+                    let bv_res = u_op.result?;
+                    let [Proj::Deref, rest @ ..] = path.as_slice() else {
+                        return None;
+                    };
+                    let mut combined_claimed = claimed_ops.clone();
+                    combined_claimed.extend(local_claimed.iter().copied());
+                    combined_claimed.insert((u_bb, u_oi));
+                    if !audit_opt_ref_projected_borrow(
+                        ctx,
+                        &combined_claimed,
+                        bv_res,
+                        elem_ty,
+                        rest,
+                        &mut plan.clobber_sites,
+                    ) {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    plan.borrows.push((u_bb, u_oi, bv_res, cur, rest.to_vec()));
+                }
+                _ if is_readonly_rc_or_native_rc_deref(ctx.func, ctx.table, u_op, cur, elem_ty) => {
+                    local_claimed.insert((u_bb, u_oi));
+                    plan.rc_derefs.push((u_bb, u_oi, cur, cur_ref_ty));
+                    plan.clobber_sites.push((u_bb, u_oi));
+                }
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } if *src == cur => {
+                    let res = u_op.result?;
+                    let r_def = ctx.func.values[res];
+                    if r_def.carrier != Carrier::Baseline
+                        || ctx.table.pointee(r_def.ty) != Some(elem_ty)
+                    {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    plan.f_aliases.push((u_bb, u_oi, res, cur));
+                    if seen.insert(res) {
+                        work.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if *v == cur && path.is_empty() => {
+                    local_claimed.insert((u_bb, u_oi));
+                    plan.f_dead_drops.push((u_bb, u_oi));
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(plan)
+}
+
+fn audit_opt_ref_elem_member(
+    ctx: &ElemLoadCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    merge_bb: RBlockId,
+    p_merge: ValueId,
+    e_ref_ty: TypeId,
+    opt_info: NullNicheOptInfo,
+    allowed_edge_targets: &BTreeSet<(RBlockId, usize)>,
+) -> Option<AuditedOptRefElemMember> {
+    let ref_ty = opt_info.payload_ty;
+    let elem_ty = ctx.table.pointee(ref_ty)?;
+    let mut aliases: BTreeSet<ValueId> = BTreeSet::new();
+    let mut work: Vec<ValueId> = vec![p_merge];
+    aliases.insert(p_merge);
+    let mut h_aliases: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
+    let mut h_dead_drops: Vec<(RBlockId, usize)> = Vec::new();
+    let mut field_unwraps: Vec<OptRefFieldUnwrapPlan> = Vec::new();
+    let mut internal_edge_src_bbs: Vec<RBlockId> = Vec::new();
+    let mut local_claimed: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut has_discriminant = false;
+
+    while let Some(cur) = work.pop() {
+        if ctx.idx.non_edge_term_uses.contains(cur) {
+            return None;
+        }
+        for &(src_bb, target_bb, target_pos) in &ctx.idx.edge_arg_targets[cur] {
+            if !allowed_edge_targets.contains(&(target_bb, target_pos)) {
+                return None;
+            }
+            if !internal_edge_src_bbs.contains(&src_bb) {
+                internal_edge_src_bbs.push(src_bb);
+            }
+        }
+        for &(u_bb, u_oi) in &ctx.idx.op_uses[cur] {
+            if !ctx.cfg.doms.is_reachable(u_bb)
+                || u_oi >= ctx.func.blocks[u_bb].plain_ops.len()
+                || claimed_ops.contains(&(u_bb, u_oi))
+                || local_claimed.contains(&(u_bb, u_oi))
+            {
+                return None;
+            }
+            let u_op = &ctx.func.blocks[u_bb].plain_ops[u_oi];
+            match &u_op.kind {
+                OpKind::Discriminant(base) if *base == cur => {
+                    has_discriminant = true;
+                }
+                OpKind::Field {
+                    base,
+                    variant: Some(v_idx),
+                    field: 0,
+                } if *base == cur && *v_idx == opt_info.some_v => {
+                    let f_res = u_op.result?;
+                    let f_def = ctx.func.values[f_res];
+                    if f_def.ty != ref_ty || f_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    let fu = audit_opt_ref_field_unwrap(
+                        ctx,
+                        claimed_ops,
+                        &mut local_claimed,
+                        cur,
+                        f_res,
+                        elem_ty,
+                    )?;
+                    field_unwraps.push(fu);
+                }
+                OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                    let res = u_op.result?;
+                    let r_def = ctx.func.values[res];
+                    if r_def.ty != e_ref_ty || r_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    h_aliases.push((u_bb, u_oi, res, cur));
+                    if aliases.insert(res) {
+                        work.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if *v == cur && path.is_empty() => {
+                    local_claimed.insert((u_bb, u_oi));
+                    h_dead_drops.push((u_bb, u_oi));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    if !has_discriminant && field_unwraps.is_empty() && internal_edge_src_bbs.is_empty() {
+        return None;
+    }
+    Some(AuditedOptRefElemMember {
+        plan: OptRefElemMemberPlan {
+            merge_bb,
+            orig_param: p_merge,
+            h_aliases,
+            h_dead_drops,
+            field_unwraps,
+            internal_edge_src_bbs,
+        },
+        aliases,
+        claimed_ops: local_claimed.into_iter().collect(),
+    })
+}
+
+fn match_elem_load_some_edge(
+    ctx: &ElemLoadCtx<'_>,
+    pred_bb: RBlockId,
+    arg: ValueId,
+    e_ref_ty: TypeId,
+    opt_info: NullNicheOptInfo,
+    elem_ty: TypeId,
+    expected_e_val: Option<TypeId>,
+) -> Option<(ValueId, TypeId)> {
+    if ctx.func.blocks[pred_bb].invoke_op().is_some() {
+        return None;
+    }
+    let payload_arg = match_opt_some_arg(ctx.func, &ctx.idx, arg, e_ref_ty, opt_info.some_v)?;
+    let r = peel_ref_copy_move_subtype(ctx.func, &ctx.idx, payload_arg);
+    let (r_bb, r_oi) = ctx.idx.def_plain[r]?;
+    let OpKind::BorrowView {
+        root: Root::Value(src),
+        path,
+        mutable: false,
+    } = &ctx.func.blocks[r_bb].plain_ops[r_oi].kind
+    else {
+        return None;
+    };
+
+    let lookup_key = match path.as_slice() {
+        [Proj::Deref, Proj::Downcast { variant }, Proj::Field { field: 0, ty }]
+            if *variant == opt_info.some_v && *ty == elem_ty =>
+        {
+            ctx.ptr_key(*src)
+        }
+        [Proj::Deref, Proj::Index(i), Proj::Downcast { variant }, Proj::Field { field: 0, ty }]
+            if *variant == opt_info.some_v && *ty == elem_ty =>
+        {
+            let e_val = slice_pointee_elem(ctx.table, ctx.func.values[*src].ty)?;
+            let pb = peel_slot_ptr_alias_idx(ctx.func, ctx.table, &ctx.idx, *src);
+            ElemLoadPtrKey::IndexView(pb, *i, e_val)
+        }
+        [Proj::Deref, Proj::ConstantIndex {
+            offset,
+            from_end,
+            min_length: _,
+        }, Proj::Downcast { variant }, Proj::Field { field: 0, ty }]
+            if *variant == opt_info.some_v && *ty == elem_ty =>
+        {
+            let e_val = slice_pointee_elem(ctx.table, ctx.func.values[*src].ty)?;
+            let pb = peel_slot_ptr_alias_idx(ctx.func, ctx.table, &ctx.idx, *src);
+            ElemLoadPtrKey::ConstIndexView(pb, *offset, *from_end, e_val)
+        }
+        _ => return None,
+    };
+
+    let cands = ctx.elem_derefs.get(&lookup_key)?;
+    for &(u_val, u_bb, u_oi) in cands {
+        let u_ty = ctx.func.values[u_val].ty;
+        if expected_e_val.is_some_and(|ev| ev != u_ty) {
+            continue;
+        }
+        let Some(u_info) = inspect_null_niche_opt(ctx.table, u_ty) else {
+            continue;
+        };
+        if u_info.none_v != opt_info.none_v
+            || u_info.some_v != opt_info.some_v
+            || u_info.none_discr != opt_info.none_discr
+            || u_info.some_discr != opt_info.some_discr
+            || u_info.payload_ty != elem_ty
+        {
+            continue;
+        }
+        let dom_r =
+            (u_bb == r_bb && u_oi < r_oi) || (u_bb != r_bb && ctx.cfg.doms.dominates(u_bb, r_bb));
+        let dom_pred = u_bb == pred_bb || ctx.cfg.doms.dominates(u_bb, pred_bb);
+        if !dom_r || !dom_pred {
+            continue;
+        }
+        if no_clobber_between(
+            ctx.func,
+            ctx.cfg,
+            u_bb,
+            u_oi + 1,
+            pred_bb,
+            ctx.func.blocks[pred_bb].plain_ops.len(),
+            |op| !ctx.op_may_clobber(u_ty, op),
+        ) {
+            return Some((u_val, u_ty));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct OptRefRootSeed {
+    root_bb: RBlockId,
+    root_pos: usize,
+    p_root: ValueId,
+    e_ref_ty: TypeId,
+    opt_info: NullNicheOptInfo,
+    payload_pointee: TypeId,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct OptNoneEmitKey {
+    pred_bb: RBlockId,
+    enum_ty: TypeId,
+    none_v: u32,
+    is_const: bool,
+}
+
+fn emit_or_reuse_opt_none_arg(
+    raw: &mut Func,
+    none_cache: &mut BTreeMap<OptNoneEmitKey, ValueId>,
+    per_block_appends: &mut BTreeMap<RBlockId, Vec<Op>>,
+    key: OptNoneEmitKey,
+    origin: OriginId,
+) -> ValueId {
+    if let Some(&cached) = none_cache.get(&key) {
+        return cached;
+    }
+    let v = raw.push_value(key.enum_ty, Carrier::Baseline, origin);
+    let kind = if key.is_const {
+        OpKind::Const(ConstTree::Variant {
+            variant: VariantIdx(key.none_v),
+            fields: Vec::new(),
+        })
+    } else {
+        OpKind::Aggregate {
+            ty: key.enum_ty,
+            variant: key.none_v,
+            active_field: None,
+            fields: Vec::new(),
+        }
+    };
+    per_block_appends.entry(key.pred_bb).or_default().push(Op {
+        result: Some(v),
+        origin,
+        kind,
+    });
+    none_cache.insert(key, v);
+    v
+}
+
+fn rewrite_block_edge_arg(
+    raw: &mut Func,
+    pred_bb: RBlockId,
+    target_idx: usize,
+    target_bb: RBlockId,
+    param_pos: usize,
+    new_val: ValueId,
+) {
+    let mut edge_idx = 0usize;
+    raw.blocks[pred_bb].term.for_each_target_mut(|target| {
+        if edge_idx == target_idx && target.block == target_bb {
+            if let Some(slot) = target.args.get_mut(param_pos) {
+                *slot = new_val;
+            }
+        }
+        edge_idx += 1;
+    });
+}
+
+/// Promotes `NullNiche` `Option<&T>` merge `BlockParam` groups whose `Some` edges borrow
+/// `[Deref, Downcast(Some), Field(0)]` from a slot element already loaded by a dominating
+/// `u = Deref(elem_ptr): Option<T>` (`NullNiche`, `!is_indirect`, `!needs_clone`) into direct
+/// `Option<T>` parameters when no aliasing write occurs between each load and every payload read.
+///
+/// Replaces JS-AST `slot_deref.rs` Sub-pass 1F in verified typed SSA for both straight-line
+/// `Option::as_ref` (`fuse::try_fold`) and cross-branch merges (`if z == 0 { None } else {
+/// slice[h].as_ref() }`).
+fn promote_null_niche_opt_ref_from_elem_load(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    cfg: &Cfg,
+) -> bool {
+    let ctx = ElemLoadCtx::build(func, table, interns, cfg);
+    if ctx.elem_derefs.is_empty() {
+        return false;
+    }
+
+    let mut plans: Vec<OptRefElemGroupPlan> = Vec::new();
+    let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut claimed_params: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+
+    for &root_bb in &cfg.doms.rpo {
+        if root_bb == FuncBuilder::ENTRY || func.blocks[root_bb].params.is_empty() {
+            continue;
+        }
+        if ctx.idx.all_preds[root_bb].len() < 2
+            || ctx.idx.all_preds[root_bb]
+                .iter()
+                .any(|&p| p == root_bb || !cfg.doms.is_reachable(p))
+        {
+            continue;
+        }
+        for (root_pos, &p_root) in func.blocks[root_bb].params.iter().enumerate() {
+            if claimed_params.contains(&(root_bb, root_pos)) {
+                continue;
+            }
+            let p_def = func.values[p_root];
+            if p_def.carrier != Carrier::Baseline {
+                continue;
+            }
+            let Some((opt_info, _ref_ty, elem_ty)) = is_null_niche_opt_shared_ref(table, p_def.ty)
+            else {
+                continue;
+            };
+            if table.needs_clone(elem_ty) {
+                continue;
+            }
+            let seed = OptRefRootSeed {
+                root_bb,
+                root_pos,
+                p_root,
+                e_ref_ty: p_def.ty,
+                opt_info,
+                payload_pointee: elem_ty,
+            };
+            let Some(planned) = plan_opt_ref_elem_group(&ctx, &claimed_ops, &claimed_params, seed)
+            else {
+                continue;
+            };
+            claimed_params.extend(planned.params);
+            claimed_ops.extend(planned.claimed_ops);
+            plans.push(planned.plan);
+        }
+    }
+
+    apply_opt_ref_elem_plans(func, plans)
+}
+
+fn plan_opt_ref_elem_group(
+    ctx: &ElemLoadCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    claimed_params: &BTreeSet<(RBlockId, usize)>,
+    seed: OptRefRootSeed,
+) -> Option<PlannedOptGroup<OptRefElemGroupPlan>> {
+    let OptRefRootSeed {
+        root_bb,
+        root_pos,
+        p_root,
+        e_ref_ty,
+        opt_info,
+        payload_pointee: elem_ty,
+    } = seed;
+    let empty_targets = BTreeSet::new();
+    let root_audited = audit_opt_ref_elem_member(
+        ctx,
+        claimed_ops,
+        root_bb,
+        p_root,
+        e_ref_ty,
+        opt_info,
+        &empty_targets,
+    )?;
+
+    let mut group_members: Vec<OptRefElemMemberPlan> = vec![root_audited.plan];
+    let mut group_param_set: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    group_param_set.insert((root_bb, root_pos));
+    let mut group_aliases: BTreeSet<ValueId> = root_audited.aliases;
+    let mut group_claimed_ops: BTreeSet<(RBlockId, usize)> =
+        root_audited.claimed_ops.into_iter().collect();
+    let mut boundary_edges: Vec<OptEdgeRewrite<OptRefElemEdgePlan>> = Vec::new();
+    let mut agreed_e_val: Option<TypeId> = None;
+    let mut queue: VecDeque<(RBlockId, usize)> = VecDeque::new();
+    queue.push_back((root_bb, root_pos));
+
+    while let Some((cur_bb, cur_pos)) = queue.pop_front() {
+        let mut unique_preds: Vec<RBlockId> = ctx.idx.all_preds[cur_bb].clone();
+        unique_preds.sort_unstable();
+        unique_preds.dedup();
+
+        for pred_bb in unique_preds {
+            let targets = collect_block_edge_targets(ctx.func, pred_bb, cur_bb, cur_pos)?;
+            for (target_idx, arg) in targets {
+                if ctx.idx.def_invoke_bb[arg] == Some(pred_bb) {
+                    return None;
+                }
+                let peeled_arg = peel_value_copy_move(ctx.func, &ctx.idx, arg);
+                if group_aliases.contains(&arg) || group_aliases.contains(&peeled_arg) {
+                    let (inner_bb, _) = ctx.idx.param_def[peeled_arg]?;
+                    if ctx.cfg.doms.dominates(cur_bb, inner_bb)
+                        || !ctx.cfg.doms.dominates(inner_bb, pred_bb)
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                if let Some(is_const) =
+                    match_opt_none_arg(ctx.func, &ctx.idx, arg, e_ref_ty, opt_info.none_v)
+                {
+                    boundary_edges.push(OptEdgeRewrite {
+                        pred_bb,
+                        target_idx,
+                        target_bb: cur_bb,
+                        param_pos: cur_pos,
+                        orig_arg: arg,
+                        plan: OptRefElemEdgePlan::None { is_const },
+                    });
+                    continue;
+                }
+                if let Some((u_val, u_ty)) = match_elem_load_some_edge(
+                    ctx,
+                    pred_bb,
+                    arg,
+                    e_ref_ty,
+                    opt_info,
+                    elem_ty,
+                    agreed_e_val,
+                ) {
+                    agreed_e_val = Some(u_ty);
+                    boundary_edges.push(OptEdgeRewrite {
+                        pred_bb,
+                        target_idx,
+                        target_bb: cur_bb,
+                        param_pos: cur_pos,
+                        orig_arg: arg,
+                        plan: OptRefElemEdgePlan::SomeVal(u_val),
+                    });
+                    continue;
+                }
+                let (inner_bb, inner_pos) = ctx.idx.param_def[peeled_arg]?;
+                if group_members.len() >= 8
+                    || inner_bb == FuncBuilder::ENTRY
+                    || claimed_params.contains(&(inner_bb, inner_pos))
+                    || group_param_set.contains(&(inner_bb, inner_pos))
+                    || !ctx.cfg.doms.dominates(inner_bb, pred_bb)
+                    || ctx.idx.all_preds[inner_bb].len() < 2
+                    || ctx.idx.all_preds[inner_bb]
+                        .iter()
+                        .any(|&p| p == inner_bb || !ctx.cfg.doms.is_reachable(p))
+                    || group_members
+                        .iter()
+                        .any(|m| ctx.cfg.doms.dominates(m.merge_bb, inner_bb))
+                {
+                    return None;
+                }
+                let inner_def = ctx.func.values[peeled_arg];
+                if inner_def.carrier != Carrier::Baseline || inner_def.ty != e_ref_ty {
+                    return None;
+                }
+                let mut combined_claimed = claimed_ops.clone();
+                combined_claimed.extend(group_claimed_ops.iter().copied());
+                let inner_audited = audit_opt_ref_elem_member(
+                    ctx,
+                    &combined_claimed,
+                    inner_bb,
+                    peeled_arg,
+                    e_ref_ty,
+                    opt_info,
+                    &group_param_set,
+                )?;
+                group_param_set.insert((inner_bb, inner_pos));
+                group_aliases.extend(inner_audited.aliases);
+                group_claimed_ops.extend(inner_audited.claimed_ops);
+                group_members.push(inner_audited.plan);
+                queue.push_back((inner_bb, inner_pos));
+            }
+        }
+    }
+
+    let e_val_ty = agreed_e_val?;
+    for member in &group_members {
+        for &src_bb in &member.internal_edge_src_bbs {
+            if ctx.func.blocks[src_bb].invoke_op().is_some()
+                || !no_clobber_between(
+                    ctx.func,
+                    ctx.cfg,
+                    member.merge_bb,
+                    0,
+                    src_bb,
+                    ctx.func.blocks[src_bb].plain_ops.len(),
+                    |op| !ctx.op_may_clobber(e_val_ty, op),
+                )
+            {
+                return None;
+            }
+        }
+        for fu in &member.field_unwraps {
+            for &(c_bb, c_oi) in &fu.clobber_sites {
+                if !no_clobber_between(ctx.func, ctx.cfg, member.merge_bb, 0, c_bb, c_oi, |op| {
+                    !ctx.op_may_clobber(e_val_ty, op)
+                }) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(PlannedOptGroup {
+        plan: OptRefElemGroupPlan {
+            e_val_ty,
+            elem_ty,
+            none_v: opt_info.none_v,
+            some_v: opt_info.some_v,
+            members: group_members,
+            boundary_edges,
+        },
+        params: group_param_set,
+        claimed_ops: group_claimed_ops,
+    })
+}
+
+fn apply_opt_ref_elem_plans(func: &mut FuncMut<'_>, plans: Vec<OptRefElemGroupPlan>) -> bool {
+    if plans.is_empty() {
+        return false;
+    }
+    enum Edit {
+        Replace(usize, Op),
+        Remove(usize),
+        WrapRcDeref {
+            oi: usize,
+            old_recv: ValueId,
+            h_base: ValueId,
+            some_v: u32,
+            elem_ty: TypeId,
+            ref_ty: TypeId,
+        },
+    }
+    impl Edit {
+        fn oi(&self) -> usize {
+            match self {
+                Self::Replace(oi, _) | Self::Remove(oi) | Self::WrapRcDeref { oi, .. } => *oi,
+            }
+        }
+    }
+
+    let raw = func.raw_mut();
+    let mut per_block_edits: BTreeMap<RBlockId, Vec<Edit>> = BTreeMap::new();
+    let mut per_block_appends: BTreeMap<RBlockId, Vec<Op>> = BTreeMap::new();
+    let mut none_cache: BTreeMap<OptNoneEmitKey, ValueId> = BTreeMap::new();
+    let mut dead_seeds: Vec<ValueId> = Vec::new();
+
+    for plan in plans {
+        for member in plan.members {
+            raw.values[member.orig_param].ty = plan.e_val_ty;
+            for (a_bb, a_oi, a_res, a_src) in member.h_aliases {
+                let origin = raw.blocks[a_bb].plain_ops[a_oi].origin;
+                raw.values[a_res].ty = plan.e_val_ty;
+                per_block_edits.entry(a_bb).or_default().push(Edit::Replace(
+                    a_oi,
+                    Op {
+                        result: Some(a_res),
+                        origin,
+                        kind: OpKind::Copy(a_src),
+                    },
+                ));
+            }
+            for (d_bb, d_oi) in member.h_dead_drops {
+                per_block_edits
+                    .entry(d_bb)
+                    .or_default()
+                    .push(Edit::Remove(d_oi));
+            }
+            for fu in member.field_unwraps {
+                raw.values[fu.field_val].ty = plan.elem_ty;
+                dead_seeds.push(fu.field_val);
+                for (a_bb, a_oi, a_res, a_src) in fu.f_aliases {
+                    let origin = raw.blocks[a_bb].plain_ops[a_oi].origin;
+                    raw.values[a_res].ty = plan.elem_ty;
+                    dead_seeds.push(a_res);
+                    per_block_edits.entry(a_bb).or_default().push(Edit::Replace(
+                        a_oi,
+                        Op {
+                            result: Some(a_res),
+                            origin,
+                            kind: OpKind::Copy(a_src),
+                        },
+                    ));
+                }
+                for (d_bb, d_oi, d_res, ptr_arg) in fu.derefs {
+                    let origin = raw.blocks[d_bb].plain_ops[d_oi].origin;
+                    per_block_edits.entry(d_bb).or_default().push(Edit::Replace(
+                        d_oi,
+                        Op {
+                            result: Some(d_res),
+                            origin,
+                            kind: OpKind::Copy(ptr_arg),
+                        },
+                    ));
+                }
+                for (bv_bb, bv_oi, bv_res, ptr_arg, rest) in fu.borrows {
+                    let origin = raw.blocks[bv_bb].plain_ops[bv_oi].origin;
+                    let kind = if rest.is_empty() {
+                        OpKind::BorrowView {
+                            root: Root::Value(fu.h_base),
+                            path: vec![
+                                Proj::Downcast {
+                                    variant: plan.some_v,
+                                },
+                                Proj::Field {
+                                    field: 0,
+                                    ty: plan.elem_ty,
+                                },
+                            ],
+                            mutable: false,
+                        }
+                    } else {
+                        OpKind::BorrowView {
+                            root: Root::Value(ptr_arg),
+                            path: rest,
+                            mutable: false,
+                        }
+                    };
+                    per_block_edits
+                        .entry(bv_bb)
+                        .or_default()
+                        .push(Edit::Replace(
+                            bv_oi,
+                            Op {
+                                result: Some(bv_res),
+                                origin,
+                                kind,
+                            },
+                        ));
+                }
+                for (rc_bb, rc_oi, ptr_arg, ref_ty) in fu.rc_derefs {
+                    per_block_edits
+                        .entry(rc_bb)
+                        .or_default()
+                        .push(Edit::WrapRcDeref {
+                            oi: rc_oi,
+                            old_recv: ptr_arg,
+                            h_base: fu.h_base,
+                            some_v: plan.some_v,
+                            elem_ty: plan.elem_ty,
+                            ref_ty,
+                        });
+                }
+                for (dr_bb, dr_oi) in fu.f_dead_drops {
+                    per_block_edits
+                        .entry(dr_bb)
+                        .or_default()
+                        .push(Edit::Remove(dr_oi));
+                }
+            }
+        }
+
+        for edge in plan.boundary_edges {
+            dead_seeds.push(edge.orig_arg);
+            let origin = raw.values[raw.blocks[edge.target_bb].params[edge.param_pos]].origin;
+            let new_val = match edge.plan {
+                OptRefElemEdgePlan::None { is_const } => emit_or_reuse_opt_none_arg(
+                    raw,
+                    &mut none_cache,
+                    &mut per_block_appends,
+                    OptNoneEmitKey {
+                        pred_bb: edge.pred_bb,
+                        enum_ty: plan.e_val_ty,
+                        none_v: plan.none_v,
+                        is_const,
+                    },
+                    origin,
+                ),
+                OptRefElemEdgePlan::SomeVal(u_val) => u_val,
+            };
+            rewrite_block_edge_arg(
+                raw,
+                edge.pred_bb,
+                edge.target_idx,
+                edge.target_bb,
+                edge.param_pos,
+                new_val,
+            );
+        }
+    }
+
+    for (bb, mut edits) in per_block_edits {
+        edits.sort_by_key(|e| std::cmp::Reverse(e.oi()));
+        for edit in edits {
+            match edit {
+                Edit::Replace(oi, op) => {
+                    raw.blocks[bb].plain_ops[oi] = op;
+                }
+                Edit::Remove(oi) => {
+                    raw.blocks[bb].plain_ops.remove(oi);
+                }
+                Edit::WrapRcDeref {
+                    oi,
+                    old_recv,
+                    h_base,
+                    some_v,
+                    elem_ty,
+                    ref_ty,
+                } => {
+                    let origin = raw.blocks[bb].plain_ops[oi].origin;
+                    let bv = raw.push_value(ref_ty, Carrier::Baseline, origin);
+                    if let Some(recv) =
+                        readonly_rc_deref_recv_mut(&mut raw.blocks[bb].plain_ops[oi].kind, old_recv)
+                    {
+                        *recv = bv;
+                    } else {
+                        unreachable!("invariant: audited RcDeref op kind changed");
+                    }
+                    raw.blocks[bb].plain_ops.insert(
+                        oi,
+                        Op {
+                            result: Some(bv),
+                            origin,
+                            kind: OpKind::BorrowView {
+                                root: Root::Value(h_base),
+                                path: vec![
+                                    Proj::Downcast { variant: some_v },
+                                    Proj::Field {
+                                        field: 0,
+                                        ty: elem_ty,
+                                    },
+                                ],
+                                mutable: false,
+                            },
+                        },
+                    );
+                }
+            }
+        }
+    }
+    for (bb, ops) in per_block_appends {
+        raw.blocks[bb].plain_ops.extend(ops);
+    }
+    sweep_dead_pure_defs(raw, &dead_seeds);
+    true
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FieldRefTargetSpec {
+    e_parent_ty: TypeId,
+    parent_ty: TypeId,
+    struct_ty: TypeId,
+    field_idx: u32,
+    needs_deref: bool,
+}
+
+struct FieldRefCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    cfg: &'a Cfg,
+    idx: PtrMergeUseIndex,
+    mutated_base: BitSet<ValueId>,
+}
+
+impl<'a> FieldRefCtx<'a> {
+    fn build(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: Option<&'a Interns>,
+        cfg: &'a Cfg,
+    ) -> Self {
+        let idx = PtrMergeUseIndex::build(func);
+        let mut mutated_base: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } =
+                    op.kind
+                {
+                    if func.values.get(base).is_some() {
+                        mutated_base.insert(base);
+                    }
+                }
+            }
+        }
+        Self {
+            func,
+            table,
+            interns,
+            cfg,
+            idx,
+            mutated_base,
+        }
+    }
+}
+
+struct OptFieldRefMemberPlan {
+    merge_bb: RBlockId,
+    orig_param: ValueId,
+    h_aliases: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    h_dead_drops: Vec<(RBlockId, usize)>,
+    field_vals: Vec<ValueId>,
+    f_aliases: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    derefs: Vec<(RBlockId, usize, ValueId, ValueId)>,
+    f_dead_drops: Vec<(RBlockId, usize)>,
+}
+
+struct AuditedOptFieldRefMember {
+    plan: OptFieldRefMemberPlan,
+    aliases: BTreeSet<ValueId>,
+    claimed_ops: Vec<(RBlockId, usize)>,
+}
+
+enum OptFieldRefEdgePlan {
+    None { is_const: bool },
+    ParentOpt(ValueId),
+}
+
+struct OptFieldRefGroupPlan {
+    spec: FieldRefTargetSpec,
+    none_v: u32,
+    members: Vec<OptFieldRefMemberPlan>,
+    boundary_edges: Vec<OptEdgeRewrite<OptFieldRefEdgePlan>>,
+}
+
+fn validate_field_ref_parent(
+    ctx: &FieldRefCtx<'_>,
+    parent_opt: ValueId,
+    pred_bb: RBlockId,
+    opt_info: NullNicheOptInfo,
+    field_ty: TypeId,
+    field_idx: u32,
+    via_deref: bool,
+) -> Option<FieldRefTargetSpec> {
+    if ctx.func.values[parent_opt].carrier != Carrier::Baseline
+        || ctx.idx.moved.contains(parent_opt)
+        || ctx.mutated_base.contains(parent_opt)
+        || !value_dominates_block_end(ctx.func, ctx.cfg, &ctx.idx, parent_opt, pred_bb)
+    {
+        return None;
+    }
+    let e_parent_ty = ctx.func.values[parent_opt].ty;
+    if ctx.table.needs_clone(e_parent_ty) {
+        return None;
+    }
+    let p_info = inspect_null_niche_opt(ctx.table, e_parent_ty)?;
+    if p_info.none_v != opt_info.none_v
+        || p_info.some_v != opt_info.some_v
+        || p_info.none_discr != opt_info.none_discr
+        || p_info.some_discr != opt_info.some_discr
+    {
+        return None;
+    }
+    let parent_ty = p_info.payload_ty;
+    let parent_desc = ctx.table.get(parent_ty)?;
+    if parent_desc.js.transparent.is_some() || parent_desc.js.crosses_transparent_union {
+        return None;
+    }
+    let (struct_ty, needs_deref) = if !via_deref {
+        if !parent_desc.js.is_indirect || parent_desc.js.needs_clone {
+            return None;
+        }
+        (parent_ty, false)
+    } else {
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = parent_desc.kind
+        else {
+            return None;
+        };
+        if parent_desc.js.pointer_form() != Some(PointerForm::Thin) {
+            return None;
+        }
+        (pointee, true)
+    };
+    let struct_desc = ctx.table.get(struct_ty)?;
+    if !struct_desc.js.is_indirect
+        || struct_desc.js.transparent.is_some()
+        || struct_desc.js.crosses_transparent_union
+        || struct_desc.js.unsized_tail().is_some()
+        || !struct_desc.layout.is_sized()
+        || struct_desc.layout.is_zst()
+        || struct_desc.boundary() != PinnedBoundary::None
+        || struct_desc.candidate() != RepresentationCandidate::None
+    {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    } = &struct_desc.kind
+    else {
+        return None;
+    };
+    let fd = fields.get(FieldIdx(field_idx))?;
+    if fd.ty != field_ty {
+        return None;
+    }
+    let FieldKey::Name(name_id) = fd.key else {
+        return None;
+    };
+    if ctx.interns.and_then(|i| i.str(name_id)) == Some("__proto__") {
+        return None;
+    }
+    Some(FieldRefTargetSpec {
+        e_parent_ty,
+        parent_ty,
+        struct_ty,
+        field_idx,
+        needs_deref,
+    })
+}
+
+fn match_field_ref_some_edge(
+    ctx: &FieldRefCtx<'_>,
+    pred_bb: RBlockId,
+    arg: ValueId,
+    e_field_ref_ty: TypeId,
+    opt_info: NullNicheOptInfo,
+    field_ty: TypeId,
+    expected_spec: Option<FieldRefTargetSpec>,
+) -> Option<(ValueId, FieldRefTargetSpec)> {
+    let payload_arg = match_opt_some_arg(ctx.func, &ctx.idx, arg, e_field_ref_ty, opt_info.some_v)?;
+    let r = peel_ref_copy_move_subtype(ctx.func, &ctx.idx, payload_arg);
+    let (r_bb, r_oi) = ctx.idx.def_plain[r]?;
+    let OpKind::BorrowView {
+        root: Root::Value(src),
+        path,
+        mutable: false,
+    } = &ctx.func.blocks[r_bb].plain_ops[r_oi].kind
+    else {
+        return None;
+    };
+
+    let (parent_opt, proj_parent_ty, field_idx, proj_field_ty, via_deref) = match path.as_slice() {
+        [Proj::Downcast { variant }, Proj::Field { field: 0, ty: p_ty }, Proj::Field { field, ty }]
+            if *variant == opt_info.some_v =>
+        {
+            (*src, *p_ty, *field, *ty, false)
+        }
+        [Proj::Downcast { variant }, Proj::Field { field: 0, ty: p_ty }, Proj::Deref, Proj::Field { field, ty }]
+            if *variant == opt_info.some_v =>
+        {
+            (*src, *p_ty, *field, *ty, true)
+        }
+        [Proj::Field { field, ty }] => {
+            let peeled_src = peel_ref_copy_move_subtype(ctx.func, &ctx.idx, *src);
+            let (s_bb, s_oi) = ctx.idx.def_plain[peeled_src]?;
+            let OpKind::Field {
+                base,
+                variant: Some(v_idx),
+                field: 0,
+            } = ctx.func.blocks[s_bb].plain_ops[s_oi].kind
+            else {
+                return None;
+            };
+            if v_idx != opt_info.some_v {
+                return None;
+            }
+            (base, ctx.func.values[peeled_src].ty, *field, *ty, false)
+        }
+        [Proj::Deref, Proj::Field { field, ty }] => {
+            let peeled_src = peel_ref_copy_move_subtype(ctx.func, &ctx.idx, *src);
+            let (s_bb, s_oi) = ctx.idx.def_plain[peeled_src]?;
+            let OpKind::Field {
+                base,
+                variant: Some(v_idx),
+                field: 0,
+            } = ctx.func.blocks[s_bb].plain_ops[s_oi].kind
+            else {
+                return None;
+            };
+            if v_idx != opt_info.some_v {
+                return None;
+            }
+            (base, ctx.func.values[peeled_src].ty, *field, *ty, true)
+        }
+        _ => return None,
+    };
+
+    if proj_field_ty != field_ty {
+        return None;
+    }
+    let spec = validate_field_ref_parent(
+        ctx, parent_opt, pred_bb, opt_info, field_ty, field_idx, via_deref,
+    )?;
+    if proj_parent_ty != spec.parent_ty || expected_spec.is_some_and(|exp| exp != spec) {
+        return None;
+    }
+    Some((parent_opt, spec))
+}
+
+fn audit_opt_field_ref_member(
+    ctx: &FieldRefCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    merge_bb: RBlockId,
+    p_merge: ValueId,
+    e_field_ref_ty: TypeId,
+    opt_info: NullNicheOptInfo,
+    allowed_edge_targets: &BTreeSet<(RBlockId, usize)>,
+) -> Option<AuditedOptFieldRefMember> {
+    let ref_ty = opt_info.payload_ty;
+    let field_ty = ctx.table.pointee(ref_ty)?;
+    let mut aliases: BTreeSet<ValueId> = BTreeSet::new();
+    let mut work: Vec<ValueId> = vec![p_merge];
+    aliases.insert(p_merge);
+    let mut h_aliases: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
+    let mut h_dead_drops: Vec<(RBlockId, usize)> = Vec::new();
+    let mut field_vals: Vec<ValueId> = Vec::new();
+    let mut f_aliases: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
+    let mut derefs: Vec<(RBlockId, usize, ValueId, ValueId)> = Vec::new();
+    let mut f_dead_drops: Vec<(RBlockId, usize)> = Vec::new();
+    let mut local_claimed: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut any_allowed_edge = false;
+
+    while let Some(cur) = work.pop() {
+        if ctx.idx.non_edge_term_uses.contains(cur) {
+            return None;
+        }
+        for &(_, target_bb, target_pos) in &ctx.idx.edge_arg_targets[cur] {
+            if !allowed_edge_targets.contains(&(target_bb, target_pos)) {
+                return None;
+            }
+            any_allowed_edge = true;
+        }
+        for &(u_bb, u_oi) in &ctx.idx.op_uses[cur] {
+            if !ctx.cfg.doms.is_reachable(u_bb)
+                || u_oi >= ctx.func.blocks[u_bb].plain_ops.len()
+                || claimed_ops.contains(&(u_bb, u_oi))
+                || local_claimed.contains(&(u_bb, u_oi))
+            {
+                return None;
+            }
+            let u_op = &ctx.func.blocks[u_bb].plain_ops[u_oi];
+            match &u_op.kind {
+                OpKind::Discriminant(base) if *base == cur => {}
+                OpKind::Field {
+                    base,
+                    variant: Some(v_idx),
+                    field: 0,
+                } if *base == cur && *v_idx == opt_info.some_v => {
+                    let f_res = u_op.result?;
+                    let f_def = ctx.func.values[f_res];
+                    if f_def.ty != ref_ty || f_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    field_vals.push(f_res);
+                    let mut f_seen: BTreeSet<ValueId> = BTreeSet::new();
+                    let mut f_work: Vec<ValueId> = vec![f_res];
+                    f_seen.insert(f_res);
+                    while let Some(f_cur) = f_work.pop() {
+                        if ctx.idx.non_edge_term_uses.contains(f_cur)
+                            || !ctx.idx.edge_arg_targets[f_cur].is_empty()
+                        {
+                            return None;
+                        }
+                        for &(fu_bb, fu_oi) in &ctx.idx.op_uses[f_cur] {
+                            if !ctx.cfg.doms.is_reachable(fu_bb)
+                                || fu_oi >= ctx.func.blocks[fu_bb].plain_ops.len()
+                                || claimed_ops.contains(&(fu_bb, fu_oi))
+                                || local_claimed.contains(&(fu_bb, fu_oi))
+                            {
+                                return None;
+                            }
+                            let fu_op = &ctx.func.blocks[fu_bb].plain_ops[fu_oi];
+                            match &fu_op.kind {
+                                OpKind::Deref(p) if *p == f_cur => {
+                                    let d_res = fu_op.result?;
+                                    let d_def = ctx.func.values[d_res];
+                                    if d_def.ty != field_ty || d_def.carrier != Carrier::Baseline {
+                                        return None;
+                                    }
+                                    local_claimed.insert((fu_bb, fu_oi));
+                                    derefs.push((fu_bb, fu_oi, d_res, f_cur));
+                                }
+                                OpKind::Copy(src)
+                                | OpKind::Move(src)
+                                | OpKind::Cast {
+                                    kind: CastKind::Subtype,
+                                    v: src,
+                                    ..
+                                } if *src == f_cur => {
+                                    let res = fu_op.result?;
+                                    let r_def = ctx.func.values[res];
+                                    if r_def.carrier != Carrier::Baseline
+                                        || ctx.table.pointee(r_def.ty) != Some(field_ty)
+                                    {
+                                        return None;
+                                    }
+                                    local_claimed.insert((fu_bb, fu_oi));
+                                    f_aliases.push((fu_bb, fu_oi, res, f_cur));
+                                    if f_seen.insert(res) {
+                                        f_work.push(res);
+                                    }
+                                }
+                                OpKind::Drop {
+                                    root: Root::Value(v),
+                                    path,
+                                    glue: DropGlue::None,
+                                } if *v == f_cur && path.is_empty() => {
+                                    local_claimed.insert((fu_bb, fu_oi));
+                                    f_dead_drops.push((fu_bb, fu_oi));
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) if *src == cur => {
+                    let res = u_op.result?;
+                    let r_def = ctx.func.values[res];
+                    if r_def.ty != e_field_ref_ty || r_def.carrier != Carrier::Baseline {
+                        return None;
+                    }
+                    local_claimed.insert((u_bb, u_oi));
+                    h_aliases.push((u_bb, u_oi, res, cur));
+                    if aliases.insert(res) {
+                        work.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if *v == cur && path.is_empty() => {
+                    local_claimed.insert((u_bb, u_oi));
+                    h_dead_drops.push((u_bb, u_oi));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    if derefs.is_empty() && !any_allowed_edge {
+        return None;
+    }
+    Some(AuditedOptFieldRefMember {
+        plan: OptFieldRefMemberPlan {
+            merge_bb,
+            orig_param: p_merge,
+            h_aliases,
+            h_dead_drops,
+            field_vals,
+            f_aliases,
+            derefs,
+            f_dead_drops,
+        },
+        aliases,
+        claimed_ops: local_claimed.into_iter().collect(),
+    })
+}
+
+/// Promotes `NullNiche` `Option<&Field>` (`PointerForm::Slot`) merge `BlockParam` groups whose
+/// `Some` edges project the exact same named non-transparent struct field off an `Option<Parent>`
+/// or `Option<&Parent>` (`NullNiche`, indirect `Parent` / `Thin` `&Parent`) into `Option<Parent>`
+/// or `Option<&Parent>`, rewriting read-only `Deref(f)` directly into `Field(f, field_idx)` (or
+/// `Field(Deref(f), field_idx)`) at the exact original deref site.
+///
+/// Replaces JS-AST `slot_deref.rs` Pass 2 (`fuse_nullable_field_ref_slots`) in verified typed SSA.
+fn promote_null_niche_opt_field_ref(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    cfg: &Cfg,
+) -> bool {
+    let ctx = FieldRefCtx::build(func, table, interns, cfg);
+    let mut plans: Vec<OptFieldRefGroupPlan> = Vec::new();
+    let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut claimed_params: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+
+    for &root_bb in &cfg.doms.rpo {
+        if root_bb == FuncBuilder::ENTRY || func.blocks[root_bb].params.is_empty() {
+            continue;
+        }
+        if ctx.idx.all_preds[root_bb].len() < 2
+            || ctx.idx.all_preds[root_bb]
+                .iter()
+                .any(|&p| p == root_bb || !cfg.doms.is_reachable(p))
+        {
+            continue;
+        }
+        for (root_pos, &p_root) in func.blocks[root_bb].params.iter().enumerate() {
+            if claimed_params.contains(&(root_bb, root_pos)) {
+                continue;
+            }
+            let p_def = func.values[p_root];
+            if p_def.carrier != Carrier::Baseline {
+                continue;
+            }
+            let Some((opt_info, ref_ty, field_ty)) = is_null_niche_opt_shared_ref(table, p_def.ty)
+            else {
+                continue;
+            };
+            if table.pointer_form(ref_ty) != Some(PointerForm::Slot) {
+                continue;
+            }
+            let seed = OptRefRootSeed {
+                root_bb,
+                root_pos,
+                p_root,
+                e_ref_ty: p_def.ty,
+                opt_info,
+                payload_pointee: field_ty,
+            };
+            let Some(planned) = plan_opt_field_ref_group(&ctx, &claimed_ops, &claimed_params, seed)
+            else {
+                continue;
+            };
+            claimed_params.extend(planned.params);
+            claimed_ops.extend(planned.claimed_ops);
+            plans.push(planned.plan);
+        }
+    }
+
+    apply_opt_field_ref_plans(func, plans)
+}
+
+fn plan_opt_field_ref_group(
+    ctx: &FieldRefCtx<'_>,
+    claimed_ops: &BTreeSet<(RBlockId, usize)>,
+    claimed_params: &BTreeSet<(RBlockId, usize)>,
+    seed: OptRefRootSeed,
+) -> Option<PlannedOptGroup<OptFieldRefGroupPlan>> {
+    let OptRefRootSeed {
+        root_bb,
+        root_pos,
+        p_root,
+        e_ref_ty: e_field_ref_ty,
+        opt_info,
+        payload_pointee: field_ty,
+    } = seed;
+    let empty_targets = BTreeSet::new();
+    let root_audited = audit_opt_field_ref_member(
+        ctx,
+        claimed_ops,
+        root_bb,
+        p_root,
+        e_field_ref_ty,
+        opt_info,
+        &empty_targets,
+    )?;
+
+    let mut group_members: Vec<OptFieldRefMemberPlan> = vec![root_audited.plan];
+    let mut group_param_set: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    group_param_set.insert((root_bb, root_pos));
+    let mut group_aliases: BTreeSet<ValueId> = root_audited.aliases;
+    let mut group_claimed_ops: BTreeSet<(RBlockId, usize)> =
+        root_audited.claimed_ops.into_iter().collect();
+    let mut boundary_edges: Vec<OptEdgeRewrite<OptFieldRefEdgePlan>> = Vec::new();
+    let mut agreed_spec: Option<FieldRefTargetSpec> = None;
+    let mut queue: VecDeque<(RBlockId, usize)> = VecDeque::new();
+    queue.push_back((root_bb, root_pos));
+
+    while let Some((cur_bb, cur_pos)) = queue.pop_front() {
+        let mut unique_preds: Vec<RBlockId> = ctx.idx.all_preds[cur_bb].clone();
+        unique_preds.sort_unstable();
+        unique_preds.dedup();
+
+        for pred_bb in unique_preds {
+            let targets = collect_block_edge_targets(ctx.func, pred_bb, cur_bb, cur_pos)?;
+            for (target_idx, arg) in targets {
+                if ctx.idx.def_invoke_bb[arg] == Some(pred_bb) {
+                    return None;
+                }
+                let peeled_arg = peel_value_copy_move(ctx.func, &ctx.idx, arg);
+                if group_aliases.contains(&arg) || group_aliases.contains(&peeled_arg) {
+                    let (inner_bb, _) = ctx.idx.param_def[peeled_arg]?;
+                    if ctx.cfg.doms.dominates(cur_bb, inner_bb)
+                        || !ctx.cfg.doms.dominates(inner_bb, pred_bb)
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                if let Some(is_const) =
+                    match_opt_none_arg(ctx.func, &ctx.idx, arg, e_field_ref_ty, opt_info.none_v)
+                {
+                    boundary_edges.push(OptEdgeRewrite {
+                        pred_bb,
+                        target_idx,
+                        target_bb: cur_bb,
+                        param_pos: cur_pos,
+                        orig_arg: arg,
+                        plan: OptFieldRefEdgePlan::None { is_const },
+                    });
+                    continue;
+                }
+                if let Some((parent_opt, spec)) = match_field_ref_some_edge(
+                    ctx,
+                    pred_bb,
+                    arg,
+                    e_field_ref_ty,
+                    opt_info,
+                    field_ty,
+                    agreed_spec,
+                ) {
+                    agreed_spec = Some(spec);
+                    boundary_edges.push(OptEdgeRewrite {
+                        pred_bb,
+                        target_idx,
+                        target_bb: cur_bb,
+                        param_pos: cur_pos,
+                        orig_arg: arg,
+                        plan: OptFieldRefEdgePlan::ParentOpt(parent_opt),
+                    });
+                    continue;
+                }
+                let (inner_bb, inner_pos) = ctx.idx.param_def[peeled_arg]?;
+                if group_members.len() >= 8
+                    || inner_bb == FuncBuilder::ENTRY
+                    || claimed_params.contains(&(inner_bb, inner_pos))
+                    || group_param_set.contains(&(inner_bb, inner_pos))
+                    || !ctx.cfg.doms.dominates(inner_bb, pred_bb)
+                    || ctx.idx.all_preds[inner_bb].len() < 2
+                    || ctx.idx.all_preds[inner_bb]
+                        .iter()
+                        .any(|&p| p == inner_bb || !ctx.cfg.doms.is_reachable(p))
+                    || group_members
+                        .iter()
+                        .any(|m| ctx.cfg.doms.dominates(m.merge_bb, inner_bb))
+                {
+                    return None;
+                }
+                let inner_def = ctx.func.values[peeled_arg];
+                if inner_def.carrier != Carrier::Baseline || inner_def.ty != e_field_ref_ty {
+                    return None;
+                }
+                let mut combined_claimed = claimed_ops.clone();
+                combined_claimed.extend(group_claimed_ops.iter().copied());
+                let inner_audited = audit_opt_field_ref_member(
+                    ctx,
+                    &combined_claimed,
+                    inner_bb,
+                    peeled_arg,
+                    e_field_ref_ty,
+                    opt_info,
+                    &group_param_set,
+                )?;
+                group_param_set.insert((inner_bb, inner_pos));
+                group_aliases.extend(inner_audited.aliases);
+                group_claimed_ops.extend(inner_audited.claimed_ops);
+                group_members.push(inner_audited.plan);
+                queue.push_back((inner_bb, inner_pos));
+            }
+        }
+    }
+
+    let spec = agreed_spec?;
+    if !group_members.iter().any(|m| !m.derefs.is_empty()) {
+        return None;
+    }
+    Some(PlannedOptGroup {
+        plan: OptFieldRefGroupPlan {
+            spec,
+            none_v: opt_info.none_v,
+            members: group_members,
+            boundary_edges,
+        },
+        params: group_param_set,
+        claimed_ops: group_claimed_ops,
+    })
+}
+
+fn apply_opt_field_ref_plans(func: &mut FuncMut<'_>, plans: Vec<OptFieldRefGroupPlan>) -> bool {
+    if plans.is_empty() {
+        return false;
+    }
+    let raw = func.raw_mut();
+    let mut per_block_replaces: BTreeMap<RBlockId, Vec<(usize, Vec<Op>)>> = BTreeMap::new();
+    let mut per_block_appends: BTreeMap<RBlockId, Vec<Op>> = BTreeMap::new();
+    let mut none_cache: BTreeMap<OptNoneEmitKey, ValueId> = BTreeMap::new();
+    let mut dead_seeds: Vec<ValueId> = Vec::new();
+
+    for plan in plans {
+        let spec = plan.spec;
+        for member in plan.members {
+            raw.values[member.orig_param].ty = spec.e_parent_ty;
+            for (a_bb, a_oi, a_res, a_src) in member.h_aliases {
+                let origin = raw.blocks[a_bb].plain_ops[a_oi].origin;
+                raw.values[a_res].ty = spec.e_parent_ty;
+                per_block_replaces.entry(a_bb).or_default().push((
+                    a_oi,
+                    vec![Op {
+                        result: Some(a_res),
+                        origin,
+                        kind: OpKind::Copy(a_src),
+                    }],
+                ));
+            }
+            for (d_bb, d_oi) in member.h_dead_drops {
+                per_block_replaces
+                    .entry(d_bb)
+                    .or_default()
+                    .push((d_oi, Vec::new()));
+            }
+            for f_val in member.field_vals {
+                raw.values[f_val].ty = spec.parent_ty;
+            }
+            for (a_bb, a_oi, a_res, a_src) in member.f_aliases {
+                let origin = raw.blocks[a_bb].plain_ops[a_oi].origin;
+                raw.values[a_res].ty = spec.parent_ty;
+                per_block_replaces.entry(a_bb).or_default().push((
+                    a_oi,
+                    vec![Op {
+                        result: Some(a_res),
+                        origin,
+                        kind: OpKind::Copy(a_src),
+                    }],
+                ));
+            }
+            for (d_bb, d_oi, d_res, f_cur) in member.derefs {
+                let origin = raw.blocks[d_bb].plain_ops[d_oi].origin;
+                let ops = if spec.needs_deref {
+                    let p_val = raw.push_value(spec.struct_ty, Carrier::Baseline, origin);
+                    vec![
+                        Op {
+                            result: Some(p_val),
+                            origin,
+                            kind: OpKind::Deref(f_cur),
+                        },
+                        Op {
+                            result: Some(d_res),
+                            origin,
+                            kind: OpKind::Field {
+                                base: p_val,
+                                variant: None,
+                                field: spec.field_idx,
+                            },
+                        },
+                    ]
+                } else {
+                    vec![Op {
+                        result: Some(d_res),
+                        origin,
+                        kind: OpKind::Field {
+                            base: f_cur,
+                            variant: None,
+                            field: spec.field_idx,
+                        },
+                    }]
+                };
+                per_block_replaces
+                    .entry(d_bb)
+                    .or_default()
+                    .push((d_oi, ops));
+            }
+            for (dr_bb, dr_oi) in member.f_dead_drops {
+                per_block_replaces
+                    .entry(dr_bb)
+                    .or_default()
+                    .push((dr_oi, Vec::new()));
+            }
+        }
+
+        for edge in plan.boundary_edges {
+            dead_seeds.push(edge.orig_arg);
+            let origin = raw.values[raw.blocks[edge.target_bb].params[edge.param_pos]].origin;
+            let new_val = match edge.plan {
+                OptFieldRefEdgePlan::None { is_const } => emit_or_reuse_opt_none_arg(
+                    raw,
+                    &mut none_cache,
+                    &mut per_block_appends,
+                    OptNoneEmitKey {
+                        pred_bb: edge.pred_bb,
+                        enum_ty: spec.e_parent_ty,
+                        none_v: plan.none_v,
+                        is_const,
+                    },
+                    origin,
+                ),
+                OptFieldRefEdgePlan::ParentOpt(parent_opt) => parent_opt,
+            };
+            rewrite_block_edge_arg(
+                raw,
+                edge.pred_bb,
+                edge.target_idx,
+                edge.target_bb,
+                edge.param_pos,
+                new_val,
+            );
+        }
+    }
+
+    for (bb, mut edits) in per_block_replaces {
+        edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (oi, ops) in edits {
+            raw.blocks[bb].plain_ops.splice(oi..=oi, ops);
+        }
+    }
+    for (bb, ops) in per_block_appends {
+        raw.blocks[bb].plain_ops.extend(ops);
+    }
+    sweep_dead_pure_defs(raw, &dead_seeds);
+    true
+}
+
 fn has_slot_offset_candidate(func: &Func, table: &TypeTable, interns: Option<&Interns>) -> bool {
     func.blocks.iter().any(|block| {
         block.plain_ops.iter().any(|op| {
@@ -9621,34 +12221,65 @@ fn rematerialize_non_escaping_slot_offsets(
                             orig_off_val: off_val,
                         })));
                 }
-            } else if !any_mut_borrow
-                && !table
-                    .ptr_info(func.values[root_val].ty)
-                    .is_some_and(|(_, is_mut, _)| is_mut)
-                && {
-                    let root_bb = hops.last().map_or(def_bb, |h| h.bb);
-                    let same_loops = |b: RBlockId| {
-                        loop_members
-                            .iter()
-                            .all(|m| m.contains(b) == m.contains(def_bb))
-                    };
-                    cfg.doms.dominates(def_bb, root_bb)
-                        && same_loops(root_bb)
-                        && hops.iter().all(|h| {
-                            cfg.doms.dominates(def_bb, h.bb)
-                                && cfg.doms.dominates(h.bb, root_bb)
-                                && same_loops(h.bb)
-                        })
-                }
-            {
-                // Mode B: mixed hot non-escaping read + cold escaping use; clone fresh offset
-                // chains before hot reads outside `dom(target_bb)` and remove dead 0-use copies
-                // so `sink_pure_ops_checked` can sink the original offset chain past guards into
-                // `target_bb`.
+            } else {
+                // Mode B: mixed hot non-escaping read + cold escaping/mutating use; clone fresh
+                // offset chains before hot reads outside `dom(target_bb)` and remove dead 0-use
+                // copies so `sink_pure_ops_checked` can sink the original offset chain past
+                // guards into `target_bb`. For mutable chains, ONLY strictly read-only
+                // `OpKind::Deref(root_val)` uses may lie outside `dom(target_bb)`.
+                let is_mut_chain = any_mut_borrow
+                    || table
+                        .ptr_info(func.values[root_val].ty)
+                        .is_some_and(|(_, is_mut, _)| is_mut);
+                let mut_chain_ok = !is_mut_chain
+                    || table.pointee(func.values[root_val].ty).is_some_and(|pt| {
+                        !table.is_indirect(pt)
+                            && !table.crosses_transparent_union(pt)
+                            && !matches!(
+                                peeled_desc(table, pt).map(|d| &d.kind),
+                                Some(
+                                    TypeKind::Str
+                                        | TypeKind::Adt {
+                                            kind: AdtKind::Union { .. },
+                                            ..
+                                        }
+                                )
+                            )
+                    });
                 let root_bb = hops.last().map_or(def_bb, |h| h.bb);
-                let mut lca = escape_bbs[0];
+                let same_loops = |b: RBlockId| {
+                    loop_members
+                        .iter()
+                        .all(|m| m.contains(b) == m.contains(def_bb))
+                };
+                if !(mut_chain_ok
+                    && cfg.doms.dominates(def_bb, root_bb)
+                    && same_loops(root_bb)
+                    && hops.iter().all(|h| {
+                        cfg.doms.dominates(def_bb, h.bb)
+                            && cfg.doms.dominates(h.bb, root_bb)
+                            && same_loops(h.bb)
+                    }))
+                {
+                    continue;
+                }
+                let mut anchor_bbs: Vec<RBlockId> = escape_bbs;
+                for &(u_bb, u_oi, is_ro_hot) in &non_esc_uses {
+                    let allowed_hot = if is_mut_chain {
+                        matches!(
+                            func.blocks[u_bb].plain_ops[u_oi].kind,
+                            OpKind::Deref(p) if p == root_val
+                        )
+                    } else {
+                        is_ro_hot
+                    };
+                    if !allowed_hot && !anchor_bbs.contains(&u_bb) {
+                        anchor_bbs.push(u_bb);
+                    }
+                }
+                let mut lca = anchor_bbs[0];
                 let mut lca_ok = true;
-                for &eb in &escape_bbs[1..] {
+                for &eb in &anchor_bbs[1..] {
                     match cfg.dom_lca(lca, eb) {
                         Some(next) => lca = next,
                         None => {
@@ -9668,7 +12299,13 @@ fn rematerialize_non_escaping_slot_offsets(
                 let hot_uses: Vec<(RBlockId, usize)> = non_esc_uses
                     .iter()
                     .filter_map(|&(u_bb, u_oi, is_ro_hot)| {
-                        if !is_ro_hot
+                        let u_op = &func.blocks[u_bb].plain_ops[u_oi];
+                        let is_hot_read = if is_mut_chain {
+                            matches!(u_op.kind, OpKind::Deref(p) if p == root_val)
+                        } else {
+                            is_ro_hot
+                        };
+                        if !is_hot_read
                             || cfg.doms.dominates(target_bb, u_bb)
                             || !loop_members
                                 .iter()
@@ -9679,12 +12316,13 @@ fn rematerialize_non_escaping_slot_offsets(
                         // Skip a pure `BorrowView`/`RawView` whose uses are all already inside
                         // `dom(target_bb)` — let `sink_pure_ops_checked` sink it with `root_val`
                         // instead of duplicating an offset chain in `def_bb`.
-                        let u_op = &func.blocks[u_bb].plain_ops[u_oi];
-                        if matches!(
-                            u_op.kind,
-                            OpKind::BorrowView { mutable: false, .. }
-                                | OpKind::RawView { mutable: false, .. }
-                        ) {
+                        if !is_mut_chain
+                            && matches!(
+                                u_op.kind,
+                                OpKind::BorrowView { mutable: false, .. }
+                                    | OpKind::RawView { mutable: false, .. }
+                            )
+                        {
                             if let Some(bv_res) = u_op.result {
                                 let has_any = !plain_uses[bv_res].is_empty()
                                     || !non_plain_bbs[bv_res].is_empty();
@@ -9896,6 +12534,7 @@ impl SinkingTriggers {
     const REMAT: u8 = 1 << 3;
     const STRING_AS_STR_MERGE: u8 = 1 << 4;
     const SLOT_OFFSET: u8 = 1 << 5;
+    const NULL_NICHE_OPT_REF_MERGE: u8 = 1 << 6;
 
     #[inline]
     const fn has(&self, flag: u8) -> bool {
@@ -9913,6 +12552,9 @@ impl SinkingTriggers {
         }
         if has_ptr_merge_deref_candidate(func, table) {
             flags |= Self::PTR_MERGE;
+        }
+        if has_null_niche_opt_ref_merge_candidate(func, table) {
+            flags |= Self::NULL_NICHE_OPT_REF_MERGE;
         }
         if has_remat_view_candidate(func, table) {
             flags |= Self::REMAT;
@@ -9994,6 +12636,10 @@ fn run_sinking_suite(
     if triggers.has(SinkingTriggers::PTR_MERGE) {
         changed |= promote_deref_only_ptr_block_params(func, table, interns, cfg);
         changed |= forward_post_merge_direct_view_derefs(func, table, interns, cfg);
+    }
+    if triggers.has(SinkingTriggers::NULL_NICHE_OPT_REF_MERGE) || changed {
+        changed |= promote_null_niche_opt_ref_from_elem_load(func, table, interns, cfg);
+        changed |= promote_null_niche_opt_field_ref(func, table, interns, cfg);
     }
     if triggers.has(SinkingTriggers::STRING_AS_STR_MERGE) {
         changed |= promote_as_str_only_string_block_params(func, table, cfg);
@@ -10136,8 +12782,8 @@ fn sink_pure_ops_checked(
             if target == def_bb || !cfg.doms.dominates(def_bb, target) {
                 continue;
             }
-            // Allocating ops (`Aggregate`, `CastKind::PointerCoercion`/`DynUpcast`, `RcNew`/`NativeRcNew`)
-            // must never sink into an irreducible subcycle relative to `def_bb`.
+            // Allocating ops (`Aggregate`, `CastKind::PointerCoercion`/`DynUpcast`, `RcNew`/`NativeRcNew`,
+            // mutable slot views) must never sink into an irreducible subcycle relative to `def_bb`.
             if matches!(
                 op.kind,
                 OpKind::Aggregate { .. }
@@ -10146,6 +12792,8 @@ fn sink_pure_ops_checked(
                         ..
                     }
                     | OpKind::Call { .. }
+                    | OpKind::BorrowView { mutable: true, .. }
+                    | OpKind::RawView { mutable: true, .. }
             ) && can_reenter_without(func, target, def_bb)
             {
                 continue;
@@ -18124,6 +20772,1917 @@ mod tests {
                     && matches!(func.blocks[entry].plain_ops[0].kind, OpKind::Call { .. }),
                 "Slot BorrowView must move past intervening call right before NativeRc::Deref"
             );
+        }
+    }
+
+    fn run_sink_with_interns(func: &mut crate::jir::repr::Func, interns: &Interns) -> bool {
+        let (changed, _) = FuncMut::track(func, |fm| {
+            super::sink_pure_ops_standalone_with_interns(fm, &interns.types, Some(interns))
+        });
+        changed
+    }
+
+    fn intern_null_niche_opt(
+        interns: &mut Interns,
+        id: TypeId,
+        payload: TypeId,
+        local_hash: u64,
+        needs_clone: bool,
+    ) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, NominalAbi, PinnedBoundary, SpecializedEnumRepr,
+            VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let s_opt = interns.intern_str("Option");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: Some(s_opt),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone,
+                is_freeze: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..js_facts(id)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            id,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+    }
+
+    fn intern_ptr_ty(
+        interns: &mut Interns,
+        id: TypeId,
+        kind: TypeKind,
+        form: PointerForm,
+        bytes: u64,
+    ) {
+        let align4 = NonZeroU64::new(4).unwrap();
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(bytes, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(form),
+                ..js_facts(id)
+            },
+        });
+    }
+
+    /// Builds a reusable `Interns` fixture for Pass 2A (`Option<&Rc<Node>>` / `Option<&CloneVal>`
+    /// -> `Option<Rc<Node>>`) tests.
+    fn mk_opt_ref_elem_world() -> (Interns, OptRefElemWorldIds) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, HeapAllocator, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+        };
+
+        let ids = OptRefElemWorldIds {
+            node_inner: TypeId(40),
+            ref_inner: TypeId(41),
+            rc_ty: TypeId(42),
+            ref_rc_slot: TypeId(43),
+            opt_rc: TypeId(44),
+            opt_ref_rc: TypeId(45),
+            raw_opt_rc: TypeId(46),
+            ref_opt_rc: TypeId(56),
+            mut_opt_rc: TypeId(47),
+            slice_opt_rc: TypeId(48),
+            ref_slice_opt_rc: TypeId(49),
+            fuse_state: TypeId(50),
+            clone_val: TypeId(51),
+            ref_clone_slot: TypeId(52),
+            opt_clone: TypeId(53),
+            opt_ref_clone: TypeId(54),
+            raw_opt_clone: TypeId(55),
+        };
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = mk_world();
+        let s_size = interns.intern_str("size");
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("NodeInner");
+        let s_fuse = interns.intern_str("Fuse");
+        let s_pos = interns.intern_str("pos");
+        let s_clone = interns.intern_str("CloneVal");
+
+        let mk_struct = |interns: &mut Interns,
+                         id: TypeId,
+                         name: crate::jir::interns::StrId,
+                         field_name: crate::jir::interns::StrId,
+                         local_hash: u64,
+                         is_indirect: bool,
+                         needs_clone: bool| {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: Some(name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(field_name),
+                            ty: USIZE,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    is_indirect,
+                    needs_clone,
+                    ..js_facts(id)
+                },
+            });
+        };
+
+        mk_struct(
+            &mut interns,
+            ids.node_inner,
+            s_node,
+            s_size,
+            801,
+            true,
+            true,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_inner,
+            TypeKind::Reference {
+                pointee: ids.node_inner,
+                mutable: false,
+            },
+            PointerForm::Thin,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.rc_ty,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 802,
+                },
+                args: vec![ids.node_inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                is_freeze: true,
+                ..js_facts(ids.rc_ty)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_rc_slot,
+            TypeKind::Reference {
+                pointee: ids.rc_ty,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        intern_null_niche_opt(&mut interns, ids.opt_rc, ids.rc_ty, 803, false);
+        intern_null_niche_opt(&mut interns, ids.opt_ref_rc, ids.ref_rc_slot, 804, false);
+        intern_ptr_ty(
+            &mut interns,
+            ids.raw_opt_rc,
+            TypeKind::RawPointer {
+                pointee: ids.opt_rc,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_opt_rc,
+            TypeKind::Reference {
+                pointee: ids.opt_rc,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_opt_rc,
+            TypeKind::Reference {
+                pointee: ids.opt_rc,
+                mutable: true,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.slice_opt_rc,
+            name: None,
+            kind: TypeKind::Slice(ids.opt_rc),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: js_facts(ids.slice_opt_rc),
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_slice_opt_rc,
+            TypeKind::Reference {
+                pointee: ids.slice_opt_rc,
+                mutable: false,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        mk_struct(
+            &mut interns,
+            ids.fuse_state,
+            s_fuse,
+            s_pos,
+            805,
+            true,
+            false,
+        );
+        mk_struct(
+            &mut interns,
+            ids.clone_val,
+            s_clone,
+            s_pos,
+            806,
+            false,
+            true,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_clone_slot,
+            TypeKind::Reference {
+                pointee: ids.clone_val,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        intern_null_niche_opt(&mut interns, ids.opt_clone, ids.clone_val, 807, false);
+        intern_null_niche_opt(
+            &mut interns,
+            ids.opt_ref_clone,
+            ids.ref_clone_slot,
+            808,
+            false,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.raw_opt_clone,
+            TypeKind::RawPointer {
+                pointee: ids.opt_clone,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+
+        (interns, ids)
+    }
+
+    struct OptRefElemWorldIds {
+        node_inner: TypeId,
+        ref_inner: TypeId,
+        rc_ty: TypeId,
+        ref_rc_slot: TypeId,
+        opt_rc: TypeId,
+        opt_ref_rc: TypeId,
+        raw_opt_rc: TypeId,
+        ref_opt_rc: TypeId,
+        mut_opt_rc: TypeId,
+        slice_opt_rc: TypeId,
+        ref_slice_opt_rc: TypeId,
+        fuse_state: TypeId,
+        clone_val: TypeId,
+        ref_clone_slot: TypeId,
+        opt_clone: TypeId,
+        opt_ref_clone: TypeId,
+        raw_opt_clone: TypeId,
+    }
+
+    #[test]
+    fn pass_2a_promotes_straight_line_opt_ref_rc_across_disjoint_writes() {
+        use mires_jir_ssa::repr::{
+            Carrier, CarrierPolicy, NativeRcAction, NativeRcMeta, NativeRcOp, NativeRcPointeeShape,
+            NativeRcTier,
+        };
+
+        let (interns, ids) = mk_opt_ref_elem_world();
+        let rc_policy = CarrierPolicy::BASELINE.with(Carrier::NativeRc);
+        let mut b = FuncBuilder::new(
+            item(970),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ids.raw_opt_rc, USIZE, ids.fuse_state],
+                result: USIZE,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let none_bb = b.block();
+        let some_bb = b.block();
+        let merge_bb = b.block();
+        let use_bb = b.block();
+        let exit_bb = b.block();
+
+        let base_ptr = b.param(ids.raw_opt_rc, O);
+        let idx = b.param(USIZE, O);
+        let fuse = b.param(ids.fuse_state, O);
+        let local_cell = b.cell(USIZE, false, O);
+        b.effect(entry, OpKind::CellAlloc(local_cell), O);
+
+        let elem_ptr = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base_ptr,
+                r: idx,
+                ty: ids.raw_opt_rc,
+            },
+            ids.raw_opt_rc,
+            O,
+        );
+        let u = b.op(entry, OpKind::Deref(elem_ptr), ids.opt_rc, O);
+        let d_u = b.op(entry, OpKind::Discriminant(u), USIZE, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: d_u,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(0, none_bb)],
+                default: BlockTarget::bare(some_bb),
+            },
+        );
+
+        let v_none = b.op(
+            none_bb,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_rc,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            ids.opt_ref_rc,
+            O,
+        );
+        b.terminate(
+            none_bb,
+            RTerm::Goto(BlockTarget {
+                block: merge_bb,
+                args: vec![v_none],
+            }),
+        );
+
+        let r = b.op(
+            some_bb,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ptr),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: ids.rc_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ids.ref_rc_slot,
+            O,
+        );
+        let v_some = b.op(
+            some_bb,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_rc,
+                variant: 1,
+                active_field: None,
+                fields: vec![r],
+            },
+            ids.opt_ref_rc,
+            O,
+        );
+        b.terminate(
+            some_bb,
+            RTerm::Goto(BlockTarget {
+                block: merge_bb,
+                args: vec![v_some],
+            }),
+        );
+
+        let h = b.block_param(merge_bb, ids.opt_ref_rc, O);
+        // Disjoint writes (`f.pos = d` and unaddressed local `CellStore`) must not block promotion.
+        b.effect(
+            merge_bb,
+            OpKind::SetField {
+                base: fuse,
+                variant: None,
+                field: 0,
+                v: idx,
+            },
+            O,
+        );
+        b.effect(
+            merge_bb,
+            OpKind::CellStore {
+                cell: local_cell,
+                v: idx,
+            },
+            O,
+        );
+        let d_h = b.op(merge_bb, OpKind::Discriminant(h), USIZE, O);
+        b.terminate(
+            merge_bb,
+            RTerm::Switch {
+                scrut: d_h,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(1, use_bb)],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+
+        let f = b.op(
+            use_bb,
+            OpKind::Field {
+                base: h,
+                variant: Some(1),
+                field: 0,
+            },
+            ids.ref_rc_slot,
+            O,
+        );
+        let inner_ref = b.op(
+            use_bb,
+            OpKind::NativeRc(Box::new(NativeRcOp {
+                meta: NativeRcMeta {
+                    handle_ty: Some(ids.rc_ty),
+                    pointee_ty: ids.node_inner,
+                    pointee: NativeRcPointeeShape::Sized,
+                    tier: NativeRcTier::Counted {
+                        needs_raw_map: false,
+                        count_observed: false,
+                    },
+                    drop_is_noop: false,
+                    ephemeral_weak: false,
+                },
+                action: NativeRcAction::Deref { recv: f },
+            })),
+            ids.ref_inner,
+            O,
+        );
+        let inner_val = b.op(use_bb, OpKind::Deref(inner_ref), ids.node_inner, O);
+        let sz = b.op(
+            use_bb,
+            OpKind::Field {
+                base: inner_val,
+                variant: None,
+                field: 0,
+            },
+            USIZE,
+            O,
+        );
+        b.terminate(use_bb, RTerm::Return(Some(sz)));
+
+        let zero = b.op(
+            exit_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            USIZE,
+            O,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(zero)));
+
+        let mut func = b.finish();
+        func.verify_carriers(&interns.types, rc_policy)
+            .expect("pre verify");
+        assert!(
+            run_sink_with_interns(&mut func, &interns),
+            "Pass 2A must promote Option<&Rc<T>> to Option<Rc<T>> across disjoint writes"
+        );
+        func.verify_carriers(&interns.types, rc_policy)
+            .expect("post verify");
+        let h_after = func.blocks[merge_bb].params[0];
+        assert_eq!(
+            func.values[h_after].ty, ids.opt_rc,
+            "merge param must be promoted from Option<&Rc<T>> to Option<Rc<T>>"
+        );
+        assert!(
+            func.blocks[some_bb].plain_ops.is_empty(),
+            "dead BorrowView and Aggregate in some_bb must be swept cleanly"
+        );
+        assert!(
+            func.blocks[use_bb].plain_ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BorrowView {
+                    root: Root::Value(base),
+                    path,
+                    mutable: false,
+                } if *base == h_after
+                    && matches!(
+                        path.as_slice(),
+                        [Proj::Downcast { variant: 1 }, Proj::Field { field: 0, .. }]
+                    )
+            )),
+            "NativeRcDeref must borrow [Downcast(1), Field(0)] directly from promoted Option<Rc<T>>"
+        );
+    }
+
+    #[test]
+    fn pass_2a_promotes_cross_branch_nested_opt_ref_merge() {
+        let (interns, ids) = mk_opt_ref_elem_world();
+        let mut b = FuncBuilder::new(
+            item(971),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ids.ref_slice_opt_rc, USIZE, BOOL],
+                result: ids.opt_rc,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let outer_none = b.block();
+        let load_bb = b.block();
+        let inner_none = b.block();
+        let inner_some = b.block();
+        let inner_merge = b.block();
+        let outer_merge = b.block();
+        let use_bb = b.block();
+        let exit_bb = b.block();
+
+        let slice = b.param(ids.ref_slice_opt_rc, O);
+        let idx = b.param(USIZE, O);
+        let is_zero = b.param(BOOL, O);
+
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: is_zero,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, outer_none)],
+                default: BlockTarget::bare(load_bb),
+            },
+        );
+
+        let v_none_outer = b.op(
+            outer_none,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_rc,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            ids.opt_ref_rc,
+            O,
+        );
+        b.terminate(
+            outer_none,
+            RTerm::Goto(BlockTarget {
+                block: outer_merge,
+                args: vec![v_none_outer],
+            }),
+        );
+
+        let elem_ptr = b.op(
+            load_bb,
+            OpKind::BorrowView {
+                root: Root::Value(slice),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            ids.ref_opt_rc,
+            O,
+        );
+        let u = b.op(load_bb, OpKind::Deref(elem_ptr), ids.opt_rc, O);
+        let d_u = b.op(load_bb, OpKind::Discriminant(u), USIZE, O);
+        b.terminate(
+            load_bb,
+            RTerm::Switch {
+                scrut: d_u,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(0, inner_none)],
+                default: BlockTarget::bare(inner_some),
+            },
+        );
+
+        let v_none_inner = b.op(
+            inner_none,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_rc,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            ids.opt_ref_rc,
+            O,
+        );
+        b.terminate(
+            inner_none,
+            RTerm::Goto(BlockTarget {
+                block: inner_merge,
+                args: vec![v_none_inner],
+            }),
+        );
+
+        let r = b.op(
+            inner_some,
+            OpKind::BorrowView {
+                root: Root::Value(elem_ptr),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: ids.rc_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ids.ref_rc_slot,
+            O,
+        );
+        let v_some_inner = b.op(
+            inner_some,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_rc,
+                variant: 1,
+                active_field: None,
+                fields: vec![r],
+            },
+            ids.opt_ref_rc,
+            O,
+        );
+        b.terminate(
+            inner_some,
+            RTerm::Goto(BlockTarget {
+                block: inner_merge,
+                args: vec![v_some_inner],
+            }),
+        );
+
+        let h_inner = b.block_param(inner_merge, ids.opt_ref_rc, O);
+        b.terminate(
+            inner_merge,
+            RTerm::Goto(BlockTarget {
+                block: outer_merge,
+                args: vec![h_inner],
+            }),
+        );
+
+        let h_outer = b.block_param(outer_merge, ids.opt_ref_rc, O);
+        let d_h = b.op(outer_merge, OpKind::Discriminant(h_outer), USIZE, O);
+        b.terminate(
+            outer_merge,
+            RTerm::Switch {
+                scrut: d_h,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(1, use_bb)],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+
+        let f = b.op(
+            use_bb,
+            OpKind::Field {
+                base: h_outer,
+                variant: Some(1),
+                field: 0,
+            },
+            ids.ref_rc_slot,
+            O,
+        );
+        let rc_loaded = b.op(use_bb, OpKind::Deref(f), ids.rc_ty, O);
+        let ret_some = b.op(
+            use_bb,
+            OpKind::Aggregate {
+                ty: ids.opt_rc,
+                variant: 1,
+                active_field: None,
+                fields: vec![rc_loaded],
+            },
+            ids.opt_rc,
+            O,
+        );
+        b.terminate(use_bb, RTerm::Return(Some(ret_some)));
+
+        let ret_none = b.op(
+            exit_bb,
+            OpKind::Aggregate {
+                ty: ids.opt_rc,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            ids.opt_rc,
+            O,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(ret_none)));
+
+        let mut func = b.finish();
+        func.verify(&interns.types).expect("pre verify");
+        assert!(
+            run_sink_with_interns(&mut func, &interns),
+            "Pass 2A must promote nested cross-branch Option<&Rc<T>> merge group"
+        );
+        func.verify(&interns.types).expect("post verify");
+        assert_eq!(
+            func.values[func.blocks[inner_merge].params[0]].ty,
+            ids.opt_rc
+        );
+        assert_eq!(
+            func.values[func.blocks[outer_merge].params[0]].ty,
+            ids.opt_rc
+        );
+        assert!(
+            func.blocks[use_bb]
+                .plain_ops
+                .iter()
+                .all(|op| !matches!(op.kind, OpKind::Deref(_))),
+            "Deref(f) must rewrite to Copy(f)"
+        );
+        assert!(
+            func.blocks[inner_some].plain_ops.is_empty(),
+            "dead BorrowView and Aggregate in inner_some must be eliminated"
+        );
+    }
+
+    #[test]
+    fn pass_2a_fails_closed_on_clobbers_needs_clone_and_escapes() {
+        let (mut interns, ids) = mk_opt_ref_elem_world();
+        let s_unknown = interns.intern_str("unknown_callee");
+        let s_escape = interns.intern_str("escape_opt");
+
+        #[derive(Clone, Copy)]
+        enum NegCase {
+            UnknownCall,
+            AliasingStore,
+            NeedsClonePayload,
+            EscapingOptRef,
+        }
+
+        for case in [
+            NegCase::UnknownCall,
+            NegCase::AliasingStore,
+            NegCase::NeedsClonePayload,
+            NegCase::EscapingOptRef,
+        ] {
+            let (raw_ty, opt_val_ty, opt_ref_ty, val_ty, ref_slot_ty) = match case {
+                NegCase::NeedsClonePayload => (
+                    ids.raw_opt_clone,
+                    ids.opt_clone,
+                    ids.opt_ref_clone,
+                    ids.clone_val,
+                    ids.ref_clone_slot,
+                ),
+                _ => (
+                    ids.raw_opt_rc,
+                    ids.opt_rc,
+                    ids.opt_ref_rc,
+                    ids.rc_ty,
+                    ids.ref_rc_slot,
+                ),
+            };
+            let mut b = FuncBuilder::new(
+                item(972),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![raw_ty, ids.mut_opt_rc],
+                    result: UNIT,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let none_bb = b.block();
+            let some_bb = b.block();
+            let merge_bb = b.block();
+            let use_bb = b.block();
+            let exit_bb = b.block();
+
+            let elem_ptr = b.param(raw_ty, O);
+            let alias_mut = b.param(ids.mut_opt_rc, O);
+            let u = b.op(entry, OpKind::Deref(elem_ptr), opt_val_ty, O);
+            let d_u = b.op(entry, OpKind::Discriminant(u), USIZE, O);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: d_u,
+                    scrut_ty: USIZE,
+                    cases: vec![SwitchCase::bare(0, none_bb)],
+                    default: BlockTarget::bare(some_bb),
+                },
+            );
+
+            let v_none = b.op(
+                none_bb,
+                OpKind::Aggregate {
+                    ty: opt_ref_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                opt_ref_ty,
+                O,
+            );
+            b.terminate(
+                none_bb,
+                RTerm::Goto(BlockTarget {
+                    block: merge_bb,
+                    args: vec![v_none],
+                }),
+            );
+
+            let r = b.op(
+                some_bb,
+                OpKind::BorrowView {
+                    root: Root::Value(elem_ptr),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 1 },
+                        Proj::Field {
+                            field: 0,
+                            ty: val_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_slot_ty,
+                O,
+            );
+            let v_some = b.op(
+                some_bb,
+                OpKind::Aggregate {
+                    ty: opt_ref_ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![r],
+                },
+                opt_ref_ty,
+                O,
+            );
+            b.terminate(
+                some_bb,
+                RTerm::Goto(BlockTarget {
+                    block: merge_bb,
+                    args: vec![v_some],
+                }),
+            );
+
+            let h = b.block_param(merge_bb, opt_ref_ty, O);
+            match case {
+                NegCase::UnknownCall => {
+                    let _ = b.op(
+                        merge_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(973),
+                                link_name: s_unknown,
+                            },
+                            args: Vec::new(),
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        UNIT,
+                        O,
+                    );
+                }
+                NegCase::AliasingStore => {
+                    let fresh_none = b.op(
+                        merge_bb,
+                        OpKind::Aggregate {
+                            ty: ids.opt_rc,
+                            variant: 0,
+                            active_field: None,
+                            fields: Vec::new(),
+                        },
+                        ids.opt_rc,
+                        O,
+                    );
+                    b.effect(
+                        merge_bb,
+                        OpKind::StoreThrough {
+                            ptr: alias_mut,
+                            v: fresh_none,
+                        },
+                        O,
+                    );
+                }
+                NegCase::EscapingOptRef => {
+                    let _ = b.op(
+                        merge_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(974),
+                                link_name: s_escape,
+                            },
+                            args: vec![h],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        UNIT,
+                        O,
+                    );
+                }
+                NegCase::NeedsClonePayload => {}
+            }
+            let d_h = b.op(merge_bb, OpKind::Discriminant(h), USIZE, O);
+            b.terminate(
+                merge_bb,
+                RTerm::Switch {
+                    scrut: d_h,
+                    scrut_ty: USIZE,
+                    cases: vec![SwitchCase::bare(1, use_bb)],
+                    default: BlockTarget::bare(exit_bb),
+                },
+            );
+
+            let f = b.op(
+                use_bb,
+                OpKind::Field {
+                    base: h,
+                    variant: Some(1),
+                    field: 0,
+                },
+                ref_slot_ty,
+                O,
+            );
+            let _ = b.op(use_bb, OpKind::Deref(f), val_ty, O);
+            b.terminate(use_bb, RTerm::Return(None));
+            b.terminate(exit_bb, RTerm::Return(None));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify");
+            let _ = run_sink_with_interns(&mut func, &interns);
+            func.verify(&interns.types).expect("post verify");
+            assert_eq!(
+                func.values[func.blocks[merge_bb].params[0]].ty, opt_ref_ty,
+                "Pass 2A must fail closed and preserve Option<&T> param"
+            );
+        }
+    }
+
+    struct OptFieldRefWorldIds {
+        entry_ty: TypeId,
+        ref_entry_thin: TypeId,
+        opt_entry: TypeId,
+        opt_ref_entry: TypeId,
+        ref_u32_slot: TypeId,
+        opt_ref_u32: TypeId,
+        proto_struct: TypeId,
+        opt_proto: TypeId,
+        s_esc: crate::jir::interns::StrId,
+    }
+
+    fn mk_opt_field_ref_world() -> (Interns, OptFieldRefWorldIds) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{AdtKind, NominalAbi, PinnedBoundary, StructMeta};
+
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = mk_world();
+        let s_entry = interns.intern_str("Entry");
+        let s_key = interns.intern_str("key");
+        let s_value = interns.intern_str("value");
+        let s_proto = interns.intern_str("__proto__");
+        let s_esc = interns.intern_str("escape_ref");
+        let ids = OptFieldRefWorldIds {
+            entry_ty: TypeId(60),
+            ref_entry_thin: TypeId(61),
+            opt_entry: TypeId(62),
+            opt_ref_entry: TypeId(63),
+            ref_u32_slot: TypeId(64),
+            opt_ref_u32: TypeId(65),
+            proto_struct: TypeId(66),
+            opt_proto: TypeId(67),
+            s_esc,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: ids.entry_ty,
+            name: Some(s_entry),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 820,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_entry,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_key),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: false,
+                ..js_facts(ids.entry_ty)
+            },
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_entry_thin,
+            TypeKind::Reference {
+                pointee: ids.entry_ty,
+                mutable: false,
+            },
+            PointerForm::Thin,
+            4,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.ref_u32_slot,
+            TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.proto_struct,
+            name: Some(s_entry),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 821,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_entry,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_proto),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: false,
+                ..js_facts(ids.proto_struct)
+            },
+        });
+        intern_null_niche_opt(&mut interns, ids.opt_entry, ids.entry_ty, 822, false);
+        intern_null_niche_opt(
+            &mut interns,
+            ids.opt_ref_entry,
+            ids.ref_entry_thin,
+            823,
+            false,
+        );
+        intern_null_niche_opt(&mut interns, ids.opt_ref_u32, ids.ref_u32_slot, 824, false);
+        intern_null_niche_opt(&mut interns, ids.opt_proto, ids.proto_struct, 825, false);
+        (interns, ids)
+    }
+
+    struct OptFieldRefCase {
+        parent_opt_ty: TypeId,
+        parent_payload_ty: TypeId,
+        via_deref: bool,
+        field_idx: u32,
+        second_some_field: Option<u32>,
+        escape_f: bool,
+    }
+
+    fn build_opt_field_ref_case(
+        ids: &OptFieldRefWorldIds,
+        cfg: OptFieldRefCase,
+    ) -> (
+        crate::jir::repr::Func,
+        crate::jir::repr::RBlockId,
+        crate::jir::repr::RBlockId,
+    ) {
+        let mut b = FuncBuilder::new(
+            item(975),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![cfg.parent_opt_ty, BOOL],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let none_bb = b.block();
+        let some_a = b.block();
+        let some_b = b.block();
+        let merge_bb = b.block();
+        let use_bb = b.block();
+        let exit_bb = b.block();
+
+        let opt_p = b.param(cfg.parent_opt_ty, O);
+        let pick_b = b.param(BOOL, O);
+        let d_p = b.op(entry, OpKind::Discriminant(opt_p), USIZE, O);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: d_p,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(0, none_bb)],
+                default: BlockTarget::bare(some_a),
+            },
+        );
+
+        let v_none = b.op(
+            none_bb,
+            OpKind::Aggregate {
+                ty: ids.opt_ref_u32,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            ids.opt_ref_u32,
+            O,
+        );
+        b.terminate(
+            none_bb,
+            RTerm::Goto(BlockTarget {
+                block: merge_bb,
+                args: vec![v_none],
+            }),
+        );
+
+        let emit_some = |b: &mut FuncBuilder, bb: crate::jir::repr::RBlockId, f_idx: u32| {
+            let e = b.op(
+                bb,
+                OpKind::Field {
+                    base: opt_p,
+                    variant: Some(1),
+                    field: 0,
+                },
+                cfg.parent_payload_ty,
+                O,
+            );
+            let path = if cfg.via_deref {
+                vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: f_idx,
+                        ty: U32,
+                    },
+                ]
+            } else {
+                vec![Proj::Field {
+                    field: f_idx,
+                    ty: U32,
+                }]
+            };
+            let r = b.op(
+                bb,
+                OpKind::BorrowView {
+                    root: Root::Value(e),
+                    path,
+                    mutable: false,
+                },
+                ids.ref_u32_slot,
+                O,
+            );
+            b.op(
+                bb,
+                OpKind::Aggregate {
+                    ty: ids.opt_ref_u32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![r],
+                },
+                ids.opt_ref_u32,
+                O,
+            )
+        };
+
+        let v_some_a = emit_some(&mut b, some_a, cfg.field_idx);
+        if let Some(other_f) = cfg.second_some_field {
+            b.terminate(
+                some_a,
+                RTerm::Switch {
+                    scrut: pick_b,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, some_b)],
+                    default: BlockTarget {
+                        block: merge_bb,
+                        args: vec![v_some_a],
+                    },
+                },
+            );
+            let v_some_b = emit_some(&mut b, some_b, other_f);
+            b.terminate(
+                some_b,
+                RTerm::Goto(BlockTarget {
+                    block: merge_bb,
+                    args: vec![v_some_b],
+                }),
+            );
+        } else {
+            b.terminate(
+                some_a,
+                RTerm::Goto(BlockTarget {
+                    block: merge_bb,
+                    args: vec![v_some_a],
+                }),
+            );
+            b.terminate(some_b, RTerm::Unreachable);
+        }
+
+        let h = b.block_param(merge_bb, ids.opt_ref_u32, O);
+        let d_h = b.op(merge_bb, OpKind::Discriminant(h), USIZE, O);
+        b.terminate(
+            merge_bb,
+            RTerm::Switch {
+                scrut: d_h,
+                scrut_ty: USIZE,
+                cases: vec![SwitchCase::bare(1, use_bb)],
+                default: BlockTarget::bare(exit_bb),
+            },
+        );
+
+        let f = b.op(
+            use_bb,
+            OpKind::Field {
+                base: h,
+                variant: Some(1),
+                field: 0,
+            },
+            ids.ref_u32_slot,
+            O,
+        );
+        if cfg.escape_f {
+            let _ = b.op(
+                use_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(976),
+                        link_name: ids.s_esc,
+                    },
+                    args: vec![f],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+        }
+        let val = b.op(use_bb, OpKind::Deref(f), U32, O);
+        b.terminate(use_bb, RTerm::Return(Some(val)));
+
+        let zero = b.op(
+            exit_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.terminate(exit_bb, RTerm::Return(Some(zero)));
+        (b.finish(), merge_bb, use_bb)
+    }
+
+    #[test]
+    fn pass_2b_promotes_opt_field_ref_indirect_and_thin_parent() {
+        let (interns, ids) = mk_opt_field_ref_world();
+
+        // Positive 1: `Option<Parent>` (indirect `Parent`) -> direct `Field(f, 1)`.
+        {
+            let (mut func, merge_bb, use_bb) = build_opt_field_ref_case(
+                &ids,
+                OptFieldRefCase {
+                    parent_opt_ty: ids.opt_entry,
+                    parent_payload_ty: ids.entry_ty,
+                    via_deref: false,
+                    field_idx: 1,
+                    second_some_field: None,
+                    escape_f: false,
+                },
+            );
+            func.verify(&interns.types).expect("pre verify");
+            assert!(run_sink_with_interns(&mut func, &interns));
+            func.verify(&interns.types).expect("post verify");
+            assert_eq!(
+                func.values[func.blocks[merge_bb].params[0]].ty,
+                ids.opt_entry
+            );
+            assert!(func.blocks[use_bb].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Field {
+                    variant: None,
+                    field: 1,
+                    ..
+                }
+            )));
+        }
+
+        // Positive 2: `Option<&Parent>` (thin `&Parent`) -> `Deref(f)` + `Field(p, 1)`.
+        {
+            let (mut func, merge_bb, use_bb) = build_opt_field_ref_case(
+                &ids,
+                OptFieldRefCase {
+                    parent_opt_ty: ids.opt_ref_entry,
+                    parent_payload_ty: ids.ref_entry_thin,
+                    via_deref: true,
+                    field_idx: 1,
+                    second_some_field: None,
+                    escape_f: false,
+                },
+            );
+            func.verify(&interns.types).expect("pre verify");
+            assert!(run_sink_with_interns(&mut func, &interns));
+            func.verify(&interns.types).expect("post verify");
+            assert_eq!(
+                func.values[func.blocks[merge_bb].params[0]].ty,
+                ids.opt_ref_entry
+            );
+            assert!(func.blocks[use_bb].plain_ops.iter().any(|op| matches!(
+                op.kind,
+                OpKind::Field {
+                    variant: None,
+                    field: 1,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn pass_2b_fails_closed_on_mismatched_escaping_and_proto() {
+        let (interns, ids) = mk_opt_field_ref_world();
+
+        let neg_cases = [
+            OptFieldRefCase {
+                parent_opt_ty: ids.opt_entry,
+                parent_payload_ty: ids.entry_ty,
+                via_deref: false,
+                field_idx: 1,
+                second_some_field: Some(0),
+                escape_f: false,
+            },
+            OptFieldRefCase {
+                parent_opt_ty: ids.opt_entry,
+                parent_payload_ty: ids.entry_ty,
+                via_deref: false,
+                field_idx: 1,
+                second_some_field: None,
+                escape_f: true,
+            },
+            OptFieldRefCase {
+                parent_opt_ty: ids.opt_proto,
+                parent_payload_ty: ids.proto_struct,
+                via_deref: false,
+                field_idx: 0,
+                second_some_field: None,
+                escape_f: false,
+            },
+        ];
+
+        for case in neg_cases {
+            let (mut func, merge_bb, _) = build_opt_field_ref_case(&ids, case);
+            func.verify(&interns.types).expect("pre verify");
+            let _ = run_sink_with_interns(&mut func, &interns);
+            func.verify(&interns.types).expect("post verify");
+            assert_eq!(
+                func.values[func.blocks[merge_bb].params[0]].ty,
+                ids.opt_ref_u32
+            );
+        }
+    }
+
+    struct MutSlotSinkWorldIds {
+        mut_slice_u32: TypeId,
+        mut_u32_slot: TypeId,
+        raw_mut_u32_slot: TypeId,
+        indirect_item: TypeId,
+        mut_slice_indirect: TypeId,
+        mut_indirect_thin: TypeId,
+        s_init: crate::jir::interns::StrId,
+    }
+
+    fn mk_mut_slot_sink_world() -> (Interns, MutSlotSinkWorldIds) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{AdtKind, NominalAbi, PinnedBoundary, StructMeta};
+
+        const SLICE_U32: TypeId = TypeId(70);
+        const SLICE_INDIRECT: TypeId = TypeId(75);
+        let align4 = NonZeroU64::new(4).unwrap();
+        let mut interns = mk_world();
+        let s_init = interns.intern_str("init_slot");
+        let s_item = interns.intern_str("Item");
+        let s_val = interns.intern_str("val");
+        let ids = MutSlotSinkWorldIds {
+            mut_slice_u32: TypeId(71),
+            mut_u32_slot: TypeId(72),
+            raw_mut_u32_slot: TypeId(73),
+            indirect_item: TypeId(74),
+            mut_slice_indirect: TypeId(76),
+            mut_indirect_thin: TypeId(77),
+            s_init,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: js_facts(SLICE_U32),
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_slice_u32,
+            TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: true,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_u32_slot,
+            TypeKind::Reference {
+                pointee: U32,
+                mutable: true,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.raw_mut_u32_slot,
+            TypeKind::RawPointer {
+                pointee: U32,
+                mutable: true,
+            },
+            PointerForm::Slot,
+            4,
+        );
+        interns.intern_type(TypeDescriptor {
+            id: ids.indirect_item,
+            name: Some(s_item),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 830,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_item,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..js_facts(ids.indirect_item)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_INDIRECT,
+            name: None,
+            kind: TypeKind::Slice(ids.indirect_item),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: js_facts(SLICE_INDIRECT),
+        });
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_slice_indirect,
+            TypeKind::Reference {
+                pointee: SLICE_INDIRECT,
+                mutable: true,
+            },
+            PointerForm::FatSlice,
+            8,
+        );
+        intern_ptr_ty(
+            &mut interns,
+            ids.mut_indirect_thin,
+            TypeKind::Reference {
+                pointee: ids.indirect_item,
+                mutable: true,
+            },
+            PointerForm::Thin,
+            4,
+        );
+        (interns, ids)
+    }
+
+    #[test]
+    fn pass_3_splits_hot_deref_and_sinks_mutable_slot_view_and_offset() {
+        let (interns, ids) = mk_mut_slot_sink_world();
+
+        // 1. Positive (`BorrowView` `mutable: true`): `let slot = &mut arr[c]; if *slot == 0 {
+        //    init(slot); } else { *slot }` splits hot `Deref`s and sinks `slot` into `cold_bb`.
+        {
+            let mut b = FuncBuilder::new(
+                item(980),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_slice_u32, USIZE],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let arr = b.param(ids.mut_slice_u32, O);
+            let idx = b.param(USIZE, O);
+
+            let slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(arr),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                ids.mut_u32_slot,
+                O,
+            );
+            let cur = b.op(entry, OpKind::Deref(slot), U32, O);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cur,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+
+            let res_cold = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(981),
+                        link_name: ids.s_init,
+                    },
+                    args: vec![slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(res_cold)));
+
+            let res_hot = b.op(hot_bb, OpKind::Deref(slot), U32, O);
+            b.terminate(hot_bb, RTerm::Return(Some(res_hot)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "Pass 3 must split hot Deref uses and sink mutable BorrowView into cold_bb"
+            );
+            func.verify(&interns.types).expect("post verify");
+            assert!(
+                func.blocks[cold_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slot)
+                        && matches!(op.kind, OpKind::BorrowView { mutable: true, .. })),
+                "original escaping mutable BorrowView must sink into cold_bb"
+            );
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(slot)),
+                "original mutable BorrowView must not remain in entry"
+            );
+        }
+
+        // 2. Positive (`Offset` + `BorrowView([Deref], mutable: true)` Mode B): hot `Deref` in
+        //    `entry`, cold `init(slot)` in `cold_bb` sinks original `Offset` + reborrow into `cold_bb`.
+        {
+            let mut b = FuncBuilder::new(
+                item(982),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.raw_mut_u32_slot, USIZE],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let base = b.param(ids.raw_mut_u32_slot, O);
+            let idx = b.param(USIZE, O);
+
+            let off = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base,
+                    r: idx,
+                    ty: ids.raw_mut_u32_slot,
+                },
+                ids.raw_mut_u32_slot,
+                O,
+            );
+            let slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(off),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                ids.mut_u32_slot,
+                O,
+            );
+            let cur = b.op(entry, OpKind::Deref(slot), U32, O);
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cur,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+
+            let res_cold = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(983),
+                        link_name: ids.s_init,
+                    },
+                    args: vec![slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(res_cold)));
+            b.terminate(hot_bb, RTerm::Return(Some(cur)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify");
+            assert!(
+                sink_pure_ops_standalone(&mut func, &interns.types),
+                "Pass 3 Mode B must clone hot Offset chain before Deref and sink original into cold_bb"
+            );
+            func.verify(&interns.types).expect("post verify");
+            assert!(
+                func.blocks[cold_bb]
+                    .plain_ops
+                    .iter()
+                    .any(|op| op.result == Some(off))
+                    && func.blocks[cold_bb]
+                        .plain_ops
+                        .iter()
+                        .any(|op| op.result == Some(slot)),
+                "original mutable Offset + reborrow must both sink into cold_bb"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_3_fails_closed_on_thin_mut_view_and_hot_store() {
+        let (interns, ids) = mk_mut_slot_sink_world();
+
+        // Negative 1: `mutable: true` `PointerForm::Thin` (`&mut arr[i]` on indirect struct slice)
+        // reads heap memory and MUST NOT sink.
+        {
+            let mut b = FuncBuilder::new(
+                item(984),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_slice_indirect, USIZE],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let arr = b.param(ids.mut_slice_indirect, O);
+            let idx = b.param(USIZE, O);
+
+            let thin_slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(arr),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                ids.mut_indirect_thin,
+                O,
+            );
+            let loaded = b.op(entry, OpKind::Deref(thin_slot), ids.indirect_item, O);
+            let v = b.op(
+                entry,
+                OpKind::Field {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: v,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+            let _ = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(985),
+                        link_name: ids.s_init,
+                    },
+                    args: vec![thin_slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                UNIT,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(v)));
+            b.terminate(hot_bb, RTerm::Return(Some(v)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify");
+            assert!(
+                !sink_pure_ops_standalone(&mut func, &interns.types),
+                "SOUNDNESS: mutable Thin BorrowView reads heap memory and MUST NOT sink"
+            );
+            func.verify(&interns.types).expect("post verify");
+        }
+
+        // Negative 2: hot `StoreThrough` in `entry` pins mutable `slot` in `entry`, so Mode B must
+        // NOT split or sink `slot` into `cold_bb`.
+        {
+            let mut b = FuncBuilder::new(
+                item(986),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ids.mut_slice_u32, USIZE, U32],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let cold_bb = b.block();
+            let hot_bb = b.block();
+            let arr = b.param(ids.mut_slice_u32, O);
+            let idx = b.param(USIZE, O);
+            let new_v = b.param(U32, O);
+
+            let slot = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(arr),
+                    path: vec![Proj::Deref, Proj::Index(idx)],
+                    mutable: true,
+                },
+                ids.mut_u32_slot,
+                O,
+            );
+            let cur = b.op(entry, OpKind::Deref(slot), U32, O);
+            b.effect(
+                entry,
+                OpKind::StoreThrough {
+                    ptr: slot,
+                    v: new_v,
+                },
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cur,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, cold_bb)],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+            let res_cold = b.op(
+                cold_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(987),
+                        link_name: ids.s_init,
+                    },
+                    args: vec![slot],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Return(Some(res_cold)));
+            b.terminate(hot_bb, RTerm::Return(Some(cur)));
+
+            let mut func = b.finish();
+            func.verify(&interns.types).expect("pre verify");
+            assert!(
+                !sink_pure_ops_standalone(&mut func, &interns.types),
+                "hot StoreThrough in entry must pin mutable BorrowView in entry"
+            );
+            func.verify(&interns.types).expect("post verify");
         }
     }
 }

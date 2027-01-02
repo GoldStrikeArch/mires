@@ -549,6 +549,22 @@ pub(super) enum LoadKey {
         path: Vec<ProjKey>,
         ty: TypeId,
     },
+    /// Read-only or dead-handoff `OpKind::Deref(ptr)` of an indirect (`d.js.is_indirect`)
+    /// `Carrier::Baseline` value over a safe/plain place. Kept distinct from [`Self::Place`] so
+    /// indirect JS objects never leak into scalar load lookups, `CellLoad` CSE, or diamond
+    /// outer-load expansion.
+    IndirectDerefPlace {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ty: TypeId,
+    },
+    /// Same as [`Self::IndirectDerefPlace`] for a `RawView`-backed `OpKind::Deref(ptr)`.
+    IndirectDerefRawPlace {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ptr_ty: TypeId,
+        ty: TypeId,
+    },
     NativeMapTier1Field {
         recv: RecvKey,
         field: mires_jir_ssa::repr::Tier1ArrayField,
@@ -681,6 +697,70 @@ pub(in crate::opt) fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool
         && table
             .get(def.ty)
             .is_none_or(|d| !d.js.is_indirect && !d.js.needs_clone && !d.layout.is_zst())
+}
+
+/// Returns `Some(needs_clone)` iff `def` is a sized, non-ZST, non-union, non-opaque
+/// `Carrier::Baseline` indirect JS value (`d.js.is_indirect == true`) eligible for read-only or
+/// dead-handoff `OpKind::Deref` CSE.
+#[inline]
+pub(super) fn indirect_deref_needs_clone(table: &TypeTable, def: ValueDef) -> Option<bool> {
+    if def.carrier != Carrier::Baseline || table.crosses_transparent_union(def.ty) {
+        return None;
+    }
+    let desc = table.get(def.ty)?;
+    if !desc.js.is_indirect || !desc.layout.is_sized() || desc.layout.is_zst() {
+        return None;
+    }
+    let peeled = peeled_desc(table, def.ty)?;
+    if matches!(
+        peeled.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        } | TypeKind::Opaque
+            | TypeKind::Foreign(_)
+            | TypeKind::Slice(_)
+            | TypeKind::Str
+            | TypeKind::Dynamic { .. }
+    ) {
+        return None;
+    }
+    Some(desc.js.needs_clone)
+}
+
+/// Whether `ty` is a pure non-pointer, non-reference, non-indirect scalar (or ZST) whose runtime
+/// value cannot possibly carry an alias or reference into an indirect JS object.
+#[inline]
+pub(super) fn is_pure_non_ptr_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
+    if table.crosses_transparent_union(ty) {
+        return false;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if desc.layout.is_zst() {
+        return true;
+    }
+    if desc.js.is_indirect || desc.js.needs_clone {
+        return false;
+    }
+    let Some(peeled) = peeled_desc(table, ty) else {
+        return false;
+    };
+    match peeled.kind {
+        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_) => true,
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => matches!(
+            table.enum_repr(peeled.id),
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
+                    | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
+            )
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `def` is a canonical tagged-object JS enum (`{ TAG, ... }`, never niche-specialized

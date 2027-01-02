@@ -47,7 +47,7 @@ use super::dynamic_witness;
 use super::witness::{ClosedWitness, IntBytes};
 
 use self::key::{PureBinOp, PureCastKind};
-use self::memory::scan_addr_taken_cells;
+use self::memory::{scan_addr_taken_cells, IndirectUseIndex};
 use self::rewrite::{GvnScopeMark, GvnState};
 use self::scoped::{ScopedDenseMap, ScopedMap};
 
@@ -447,6 +447,7 @@ pub(crate) fn run_tracked_with_field_effects(
     let multi_block = func.blocks.len() > 1;
     let (defs, val_flags) = scan_defs_and_flags(func);
     let addr_taken_cells = scan_addr_taken_cells(func);
+    let indirect_uses = IndirectUseIndex::build_if_needed(func, table);
     let n_values = func.values.len();
     let func_effects = field_effects.map(|fe| fe.func_effect_summary(func, table, interns));
 
@@ -459,6 +460,13 @@ pub(crate) fn run_tracked_with_field_effects(
         defs,
         val_flags,
         addr_taken_cells,
+        indirect_uses,
+        indirect_deref_info: BTreeMap::new(),
+        indirect_deref_reuse: BTreeMap::new(),
+        shared_indirect_objects: BTreeSet::new(),
+        handed_off_indirect_objects: BTreeSet::new(),
+        merge_epoch: 0,
+        next_merge_epoch: 0,
         exprs: ScopedMap::new(multi_block),
         loads: ScopedMap::new(multi_block),
         diamond_exprs: ScopedMap::new(multi_block),
@@ -663,8 +671,12 @@ fn walk_dominator_tree(
             bb: RBlockId,
             edge_fact: Option<(ValueId, u128, IntBytes)>,
             clear_mode: LoadClearMode,
+            bump_merge_epoch: bool,
         },
-        Exit(GvnScopeMark),
+        Exit {
+            mark: GvnScopeMark,
+            prev_merge_epoch: u32,
+        },
     }
 
     let mut stack = Vec::with_capacity(cfg.doms.rpo.len().min(64) * 2);
@@ -672,17 +684,33 @@ fn walk_dominator_tree(
         bb: RBlockId(0),
         edge_fact: None,
         clear_mode: LoadClearMode::Full,
+        bump_merge_epoch: false,
     });
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Exit(mark) => state.rollback(mark),
+            Frame::Exit {
+                mark,
+                prev_merge_epoch,
+            } => {
+                state.rollback(mark);
+                state.merge_epoch = prev_merge_epoch;
+            }
             Frame::Enter {
                 bb,
                 edge_fact,
                 clear_mode,
+                bump_merge_epoch,
             } => {
-                stack.push(Frame::Exit(state.mark()));
+                let prev_merge_epoch = state.merge_epoch;
+                if bump_merge_epoch {
+                    state.next_merge_epoch = state.next_merge_epoch.saturating_add(1);
+                    state.merge_epoch = state.next_merge_epoch;
+                }
+                stack.push(Frame::Exit {
+                    mark: state.mark(),
+                    prev_merge_epoch,
+                });
 
                 match &clear_mode {
                     LoadClearMode::None => {}
@@ -728,6 +756,7 @@ fn walk_dominator_tree(
                         bb: child,
                         edge_fact: child_edge_fact,
                         clear_mode: child_clear,
+                        bump_merge_epoch: !is_single_pred || is_invoke_unwind,
                     });
                 }
             }

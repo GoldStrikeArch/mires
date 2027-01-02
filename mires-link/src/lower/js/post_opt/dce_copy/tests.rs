@@ -2560,111 +2560,13 @@ fn drops_dead_pure_expr_stmts_and_redundant_entry_undef_assigns() {
 }
 
 #[test]
-fn fuses_hoisted_slot_aliases_across_sibling_escape_and_folds_slice_offset_ternary() {
+fn folds_slice_offset_ternary_with_immutable_slices() {
     use super::super::PostOptMode;
 
-    // 1. Positive (sibling-branch escape, WITHOUT slice_facts):
-    //    `if (c >= n) { R = escape(b); } else { T = b.$b; U = b.$o; for (;;) { ... g = l === 0 ? b : { $b: T, $o: U + l }; y = g.$b[g.$o]; } }`
-    //    Must fuse `g` into `T[U + l]` because `b` does not escape in the `else` branch!
-    let mk_sibling_escape = |escape_in_loop: bool| {
-        let mut loop_body = vec![
-            jsast::if_(
-                jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::id("n")),
-                vec![Stmt::Break(None)],
-            ),
-            jsast::assign_stmt(
-                AssignTarget::ident("g"),
-                jsast::cond(
-                    jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::num(0.0)),
-                    jsast::id("b"),
-                    jsast::object_of(vec![
-                        ("$b", jsast::id("T")),
-                        (
-                            "$o",
-                            jsast::binary(BinOp::Add, jsast::id("U"), jsast::id("l")),
-                        ),
-                    ]),
-                ),
-            ),
-        ];
-        if escape_in_loop {
-            loop_body.push(Stmt::ExprStmt(jsast::call(
-                jsast::id("mutate_slot"),
-                vec![jsast::id("b")],
-            )));
-        }
-        loop_body.push(jsast::assign_stmt(
-            AssignTarget::ident("y"),
-            jsast::index(
-                jsast::member(jsast::id("g"), "$b"),
-                jsast::member(jsast::id("g"), "$o"),
-            ),
-        ));
-        loop_body.push(jsast::assign_stmt(
-            AssignTarget::ident("l"),
-            jsast::binary(
-                BinOp::UShr,
-                jsast::binary(BinOp::Add, jsast::id("l"), jsast::num(1.0)),
-                jsast::num(0.0),
-            ),
-        ));
-        Stmt::FunctionDecl {
-            name: "hoisted_slot".to_owned(),
-            params: vec!["b".to_owned(), "c".to_owned(), "n".to_owned()],
-            body: vec![
-                jsast::lets(vec![
-                    ("T".to_owned(), None),
-                    ("U".to_owned(), None),
-                    ("l".to_owned(), None),
-                    ("g".to_owned(), None),
-                    ("y".to_owned(), None),
-                ]),
-                jsast::if_else(
-                    jsast::binary(BinOp::Ge, jsast::id("c"), jsast::id("n")),
-                    vec![Stmt::Return(Some(jsast::call(
-                        jsast::id("escape"),
-                        vec![jsast::id("b")],
-                    )))],
-                    vec![
-                        jsast::assign_stmt(
-                            AssignTarget::ident("T"),
-                            jsast::member(jsast::id("b"), "$b"),
-                        ),
-                        jsast::assign_stmt(
-                            AssignTarget::ident("U"),
-                            jsast::member(jsast::id("b"), "$o"),
-                        ),
-                        jsast::assign_stmt(AssignTarget::ident("l"), jsast::num(0.0)),
-                        Stmt::LoopForever(loop_body),
-                        Stmt::Return(Some(jsast::id("y"))),
-                    ],
-                ),
-            ],
-        }
-    };
-
-    let mut pos = mk_sibling_escape(false);
-    super::super::run_speed_post_opts(&mut pos);
-    let pos_js = jsast::stmt_to_string(&pos);
-    assert!(
-        !pos_js.contains("$b: T") && pos_js.contains("T[U + l]"),
-        "sibling-branch escape must still fuse hoisted T/U slot derefs:\n{pos_js}"
-    );
-
-    // Negative: when `b` escapes inside the SAME loop and `b` is NOT in `immutable_slices`,
-    // `mutate_slot(b)` could mutate `b.$b`/`b.$o` so `g` MUST fail closed!
-    let mut neg = mk_sibling_escape(true);
-    super::super::run_speed_post_opts(&mut neg);
-    let neg_js = jsast::stmt_to_string(&neg);
-    assert!(
-        neg_js.contains("$b: T"),
-        "same-loop escape without immutable_slices must fail closed:\n{neg_js}"
-    );
-
-    // 2. Positive & Negative for `t[j === 0 ? v : v + j]` where `v = d.$o` inside an `if` block:
-    //    - When `d` IS in `immutable_slices` (typed-SSA slice descriptor), folds to `t[v + j]`.
-    //    - When `d` is NOT in `immutable_slices` (unknown param, `$o` could be a string field key),
-    //      MUST preserve `j === 0 ? v : v + j`.
+    // Positive & Negative for `t[j === 0 ? v : v + j]` where `v = d.$o` inside an `if` block:
+    // - When `d` IS in `immutable_slices` (typed-SSA slice descriptor), folds to `t[v + j]`.
+    // - When `d` is NOT in `immutable_slices` (unknown param, `$o` could be a string field key),
+    //   MUST preserve `j === 0 ? v : v + j`.
     let mk_ternary_fn = || Stmt::FunctionDecl {
         name: "slice_off_ternary".to_owned(),
         params: vec!["d".to_owned(), "cond".to_owned()],

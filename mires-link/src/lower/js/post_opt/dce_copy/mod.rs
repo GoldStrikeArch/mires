@@ -6,7 +6,6 @@ mod obj_fields;
 mod same_key;
 mod sink_offset;
 mod slice_elision;
-mod slot_deref;
 mod subarray;
 mod unwindow;
 mod zero_fill;
@@ -36,9 +35,6 @@ pub(super) use dce::{
 };
 pub(super) use same_key::{cse_straight_line_index_loads, fold_identical_key_member_access};
 pub(super) use sink_offset::sink_guarded_byte_offset_allocs;
-pub(super) use slot_deref::{
-    fuse_local_slot_offset_derefs_with_slices, fuse_nullable_field_ref_slots, sink_cold_slot_allocs,
-};
 pub(super) use subarray::elide_full_length_raw_array_subarray;
 pub(super) use unwindow::inline_unwindow_fast_path;
 

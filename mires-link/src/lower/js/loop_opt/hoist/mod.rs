@@ -520,16 +520,6 @@ pub(super) fn get_or_scan_rw<'a>(
     cache.get_or_insert_with(|| scan_local_rw_usage(stmts, Some(local_names)))
 }
 
-pub(in crate::lower::js) fn prune_redundant_bracketed_counter_spills(
-    stmts: &mut Vec<Stmt>,
-    local_names: &HashSet<String>,
-) -> bool {
-    if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
-        return false;
-    }
-    props::prune_redundant_bracketed_counter_spills(stmts, local_names)
-}
-
 fn hoist_loop_invariant_props_inner(
     stmts: &mut Vec<Stmt>,
     local_names: &mut HashSet<String>,

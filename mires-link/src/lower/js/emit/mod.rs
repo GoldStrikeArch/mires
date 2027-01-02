@@ -28,6 +28,14 @@ use structurizer::{Label, Region, Scrut, SelId, TmpId};
 use super::super::plan::{self, BlockPayload, CopyOperand, RScrut};
 use super::{decline, shim_call, JsCx, Res};
 
+/// Per-edge temporary carrier classification for parallel-copy cycle breakers (`CopyOperand::Temp`).
+/// Scoped to a single CFG edge so temp indices never inherit stale lane state from earlier edges.
+#[derive(Default)]
+struct EdgeCopyTemps {
+    word32: Vec<u32>,
+    physical_slot: Vec<u32>,
+}
+
 pub(crate) use ops::{names_lang_fn, panic_function};
 
 macro_rules! prefix_table_64 {
@@ -695,7 +703,7 @@ impl<'a> JsCx<'a> {
                 }
                 out.push(ret_stmt);
             } else if let Some(copies) = self.plan.copies.get(&edge) {
-                let mut word32_temps: Vec<u32> = Vec::new();
+                let mut temps = EdgeCopyTemps::default();
                 for copy in copies {
                     // An expression fused into an edge assignment has no standalone op marker.
                     // Keep its definition's source, including an imported provider's origin.
@@ -707,7 +715,7 @@ impl<'a> JsCx<'a> {
                             }
                         }
                     }
-                    self.emit_edge_copy(*copy, &mut word32_temps, out)?;
+                    self.emit_edge_copy(*copy, &mut temps, out)?;
                 }
             }
         }
@@ -729,57 +737,136 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
+    /// Whether `v` is physically carried as two plain scalar locals (`v$buf`, `v$off`) with no
+    /// skipped pair-array or scalar-entry declaration overriding its binding.
+    pub(super) fn is_plain_physical_slot_local(&self, v: ValueId) -> bool {
+        self.plan.physical_slots.contains(&v)
+            && !self.pair_arrays().is_skipped_decl(v)
+            && !self.is_skipped_scalar_entry_decl(v)
+    }
+
+    fn is_const_unit_slot_value(&self, mut v: ValueId) -> bool {
+        for _ in 0..4 {
+            if self
+                .func
+                .values
+                .get(v)
+                .is_none_or(|d| d.carrier != mires_jir_ssa::repr::Carrier::Baseline)
+            {
+                return false;
+            }
+            let Some(op) = self.def_of(v) else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Unit) => return true,
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn try_emit_physical_lane_edge_copy(
+        &mut self,
+        copy: plan::EdgeCopy,
+        temps: &mut EdgeCopyTemps,
+        out: &mut Vec<Stmt>,
+    ) -> Res<bool> {
+        if self.plan.physical_slices.is_empty() && self.plan.physical_slots.is_empty() {
+            return Ok(false);
+        }
+        if !self.plan.physical_slots.is_empty() {
+            if let (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) = (copy.dst, copy.src) {
+                if self.is_plain_physical_slot_local(src_v) && self.byte_view(src_v).is_none() {
+                    let tmp_buf = self.copy_operand_name(copy.dst)?;
+                    let tmp_off = self.copy_temp_lane_var(tmp_idx, 1);
+                    let Some(src_name) = self.name_of(src_v) else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            format!("physical slot {} has no name", src_v.0),
+                        ));
+                    };
+                    if !temps.physical_slot.contains(&tmp_idx) {
+                        temps.physical_slot.push(tmp_idx);
+                    }
+                    temps.word32.retain(|&idx| idx != tmp_idx);
+                    out.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(tmp_buf),
+                        jsast::id(format!("{src_name}$buf")),
+                    ));
+                    out.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(tmp_off),
+                        jsast::id(format!("{src_name}$off")),
+                    ));
+                    return Ok(true);
+                }
+            }
+        }
+        let CopyOperand::Value(value) = copy.dst else {
+            return Ok(false);
+        };
+        if !self.plan.physical_slices.is_empty() && self.plan.physical_slices.contains(&value) {
+            let (src, may_be_undef) = match copy.src {
+                CopyOperand::Value(v) => (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v)),
+                CopyOperand::Temp(_) => (jsast::id(self.copy_operand_name(copy.src)?), true),
+            };
+            out.extend(self.assign_physical_slice(value, src, may_be_undef)?);
+            return Ok(true);
+        }
+        if !self.plan.physical_slots.is_empty() && self.plan.physical_slots.contains(&value) {
+            let (src, may_be_undef) = if let Some(bv) = self.byte_view(value) {
+                match copy.src {
+                    CopyOperand::Value(v) => (
+                        mires_jsast::ptr::slot(
+                            self.byte_view_base_expr(bv, value)?,
+                            self.byte_view_off_expr(v)?,
+                        ),
+                        false,
+                    ),
+                    CopyOperand::Temp(_) => (jsast::id(self.copy_operand_name(copy.src)?), true),
+                }
+            } else {
+                match copy.src {
+                    CopyOperand::Value(v) if self.is_plain_physical_slot_local(v) => {
+                        (self.expr_of(v)?, false)
+                    }
+                    CopyOperand::Value(v) if self.is_const_unit_slot_value(v) => {
+                        (jsast::undefined(), false)
+                    }
+                    CopyOperand::Value(v) => {
+                        (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v))
+                    }
+                    CopyOperand::Temp(tmp_idx) if temps.physical_slot.contains(&tmp_idx) => {
+                        let tmp_off = self.copy_temp_lane_var(tmp_idx, 1);
+                        (
+                            mires_jsast::ptr::slot(
+                                jsast::id(self.copy_operand_name(copy.src)?),
+                                jsast::id(tmp_off),
+                            ),
+                            false,
+                        )
+                    }
+                    CopyOperand::Temp(_) => (jsast::id(self.copy_operand_name(copy.src)?), true),
+                }
+            };
+            out.extend(self.assign_physical_slot(value, src, may_be_undef)?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn emit_edge_copy(
         &mut self,
         copy: plan::EdgeCopy,
-        word32_temps: &mut Vec<u32>,
+        temps: &mut EdgeCopyTemps,
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
-        if !self.plan.physical_slices.is_empty() || !self.plan.physical_slots.is_empty() {
-            if let CopyOperand::Value(value) = copy.dst {
-                if !self.plan.physical_slices.is_empty()
-                    && self.plan.physical_slices.contains(&value)
-                {
-                    let (src, may_be_undef) = match copy.src {
-                        CopyOperand::Value(v) => {
-                            (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v))
-                        }
-                        CopyOperand::Temp(_) => {
-                            (jsast::id(self.copy_operand_name(copy.src)?), true)
-                        }
-                    };
-                    out.extend(self.assign_physical_slice(value, src, may_be_undef)?);
-                    return Ok(());
-                }
-                if !self.plan.physical_slots.is_empty() && self.plan.physical_slots.contains(&value)
-                {
-                    let (src, may_be_undef) = if let Some(bv) = self.byte_view(value) {
-                        match copy.src {
-                            CopyOperand::Value(v) => (
-                                mires_jsast::ptr::slot(
-                                    self.byte_view_base_expr(bv, value)?,
-                                    self.byte_view_off_expr(v)?,
-                                ),
-                                false,
-                            ),
-                            CopyOperand::Temp(_) => {
-                                (jsast::id(self.copy_operand_name(copy.src)?), true)
-                            }
-                        }
-                    } else {
-                        match copy.src {
-                            CopyOperand::Value(v) => {
-                                (self.expr_of(v)?, self.ssa_value_may_be_undef_dummy(v))
-                            }
-                            CopyOperand::Temp(_) => {
-                                (jsast::id(self.copy_operand_name(copy.src)?), true)
-                            }
-                        }
-                    };
-                    out.extend(self.assign_physical_slot(value, src, may_be_undef)?);
-                    return Ok(());
-                }
-            }
+        if self.try_emit_physical_lane_edge_copy(copy, temps, out)? {
+            return Ok(());
+        }
+        if let CopyOperand::Temp(tmp_idx) = copy.dst {
+            temps.physical_slot.retain(|&idx| idx != tmp_idx);
         }
         if self.has_i64_values() {
             let dst_is_i64 = match copy.dst {
@@ -892,18 +979,18 @@ impl<'a> JsCx<'a> {
             }
             (CopyOperand::Temp(tmp_idx), CopyOperand::Value(v)) => {
                 if self.is_word32_u32(v) {
-                    if !word32_temps.contains(&tmp_idx) {
-                        word32_temps.push(tmp_idx);
+                    if !temps.word32.contains(&tmp_idx) {
+                        temps.word32.push(tmp_idx);
                     }
                     self.expr_of_raw(v)?
                 } else {
-                    word32_temps.retain(|&idx| idx != tmp_idx);
+                    temps.word32.retain(|&idx| idx != tmp_idx);
                     self.expr_of(v)?
                 }
             }
             (CopyOperand::Value(dst_val), CopyOperand::Temp(tmp_idx)) => {
                 let tmp_id = jsast::id(self.copy_operand_name(copy.src)?);
-                let tmp_is_w32 = word32_temps.contains(&tmp_idx);
+                let tmp_is_w32 = temps.word32.contains(&tmp_idx);
                 let dst_is_w32 = self.is_word32_u32(dst_val);
                 match (dst_is_w32, tmp_is_w32) {
                     (true, true) | (false, false) => tmp_id,
@@ -916,12 +1003,12 @@ impl<'a> JsCx<'a> {
                 }
             }
             (CopyOperand::Temp(dst_idx), CopyOperand::Temp(src_idx)) => {
-                if word32_temps.contains(&src_idx) {
-                    if !word32_temps.contains(&dst_idx) {
-                        word32_temps.push(dst_idx);
+                if temps.word32.contains(&src_idx) {
+                    if !temps.word32.contains(&dst_idx) {
+                        temps.word32.push(dst_idx);
                     }
                 } else {
-                    word32_temps.retain(|&idx| idx != dst_idx);
+                    temps.word32.retain(|&idx| idx != dst_idx);
                 }
                 jsast::id(self.copy_operand_name(copy.src)?)
             }

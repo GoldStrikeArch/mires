@@ -112,6 +112,31 @@ fn ensure_vec_carriers_lowered<S: FuncStage>(
     Ok(owned)
 }
 
+/// Resolves per-function pointer-world summaries for `FusePolicy` only when World-2 linear
+/// pointers are active, avoiding any overhead in pure World-1 builds.
+fn resolve_fuse_ptr_world(
+    input: &LowerInput<'_>,
+    func: &Func,
+) -> Option<crate::analysis::ptr_world::FnPtrWorld> {
+    let world2_active = input.plans.heap.world2_mode() != crate::analysis::heap::World2Mode::Off
+        || input
+            .plans
+            .ptr_world()
+            .is_some_and(|pw| pw.any_world2_linear);
+    if !world2_active {
+        return None;
+    }
+    let pw = input.plans.ptr_world()?;
+    let item_id = input.summary.key.item?;
+    Some(pw.resolve_func(
+        item_id,
+        func,
+        input.interns,
+        input.plans.items,
+        input.plans.heap,
+    ))
+}
+
 /// Full final function-lowering entrypoint requiring a verified post-ABI function
 /// ([`VerifiedFunc<AbiRewritten>`]) and explicit [`FinalPhase`] module bindings.
 pub(crate) fn lower_final_verified(
@@ -127,6 +152,7 @@ pub(crate) fn lower_final_verified(
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();
+    let fuse_ptr_world = resolve_fuse_ptr_world(input, func.as_func());
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
@@ -134,7 +160,7 @@ pub(crate) fn lower_final_verified(
             input.table,
             input.interns,
             input.opts,
-            FusePolicy::from_input(input),
+            FusePolicy::from_input(input, fuse_ptr_world.as_ref()),
         )
     });
     let structured = crate::profile::time("lower.structure", || {
@@ -159,6 +185,7 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
     let fuse_origins = (!input.opts.minify().is_enabled() || input.opts.source_map())
         .then_some(input.origins)
         .flatten();
+    let fuse_ptr_world = resolve_fuse_ptr_world(input, func.as_func());
     let plan = crate::profile::time("lower.fuse", || {
         crate::lower::fuse::plan_with_policy(
             func,
@@ -166,7 +193,7 @@ pub(crate) fn lower_probe_verified<S: FuncStage>(
             input.table,
             input.interns,
             input.opts,
-            FusePolicy::from_input(input),
+            FusePolicy::from_input(input, fuse_ptr_world.as_ref()),
         )
     });
     let structured = crate::profile::time("lower.structure", || {

@@ -259,26 +259,14 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     });
 
     // 1a. Propagate straight-line local copy chains (e.g. `s = g; w = s.$b[s.$o]` -> `w = g.$b[g.$o]`)
-    //     so pre-LICM slot deref fusion and LICM see unaliased slot/member roots directly, then
-    //     collapse identical-key computed member accesses and fuse non-escaping local slot-offset
-    //     derefs (`u === 0 ? s : { $b, $o: ... + u }; v.$b[v.$o]` -> `B[O + u]`).
+    //     so LICM sees unaliased slot/member roots directly, then collapse identical-key computed
+    //     member accesses and straight-line index loads.
     changed |= crate::profile::time("post_opt.copy_prop_pre", || {
         dce_copy::propagate_straight_line_copy_chains(body, &local_names)
     });
     changed |= crate::profile::time("post_opt.same_key", || {
         dce_copy::fold_identical_key_member_access(body, &local_names)
             | dce_copy::cse_straight_line_index_loads(body, &local_names)
-    });
-    let slot_deref_changed = crate::profile::time("post_opt.slot_deref", || {
-        dce_copy::fuse_local_slot_offset_derefs_with_slices(
-            body,
-            &local_names,
-            &slice_facts.descriptors,
-        )
-    });
-    changed |= slot_deref_changed;
-    changed |= crate::profile::time("post_opt.nullable_field_slot", || {
-        dce_copy::fuse_nullable_field_ref_slots(body, &local_names)
     });
 
     let speed_first = mode == PostOptMode::SpeedFirst;
@@ -354,46 +342,14 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         }
     }
 
-    // 3b. Sink single-use 1-byte pointer-offset `{ $b, $o [, $s] }` allocations into cold `else`
-    //     fallbacks of guarded byte `copy_nonoverlapping` / `read_unaligned` fast paths, fuse any
-    //     remaining LICM-exposed local slot-offset derefs, and sink cold `{ $b, $o }` slot
-    //     allocations into single escaping `if` arms.
-    let mut post_licm_slot_changed = false;
-    if speed_first && features.has(PostOptFeatures::LOOP) {
-        post_licm_slot_changed = crate::profile::time("post_opt.slot_deref_post_licm", || {
-            dce_copy::fuse_local_slot_offset_derefs_with_slices(
-                body,
-                &local_names,
-                &slice_facts.descriptors,
-            )
-        });
-        changed |= post_licm_slot_changed;
-    }
-    if post_licm_slot_changed {
-        changed |= crate::profile::time("post_opt.copy_prop_post_slot", || {
-            dce_copy::propagate_straight_line_copy_chains(body, &local_names)
-        });
-        // Post-LICM nullable slot elision can remove the only unsafe dynamic index (`g.$b[g.$o]`)
-        // that forced a mid-loop scalar-counter spill (`f.pos = $lp_0;`). Run only the targeted
-        // bracketed counter spill pruner instead of repeating the full `hoist_props` pipeline.
-        if hoisted
-            && speed_first
-            && features.has(PostOptFeatures::LOOP)
-            && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
-                .contains(crate::opt::pass_config::PassGroup::LoopOpt)
-            && crate::opt::bisect::enabled("loop_opt", name.as_str())
-        {
-            changed |= crate::profile::time("post_opt.hoist_props_post_slot", || {
-                loop_opt::prune_redundant_bracketed_counter_spills(body, &local_names)
-            });
-        }
-    }
-    if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
+    // 3b. Run post-LICM constant folding, straight-line index load CSE, ephemeral box cleanup,
+    //     and single-use 1-byte pointer-offset sinking into cold `else` fallbacks.
+    if hoisted && !ran_post_fold {
         changed |= crate::profile::time("post_opt.fold_post_licm", || {
             fold::fold_stmt_list_with_slices(body, &local_names, None, &slice_facts.descriptors)
         });
     }
-    if hoisted || post_licm_slot_changed {
+    if hoisted {
         changed |= crate::profile::time("post_opt.same_key_post_licm", || {
             dce_copy::cse_straight_line_index_loads(body, &local_names)
         });
@@ -404,9 +360,6 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     if speed_first && features.has(PostOptFeatures::IF) {
         changed |= crate::profile::time("post_opt.sink_byte_offset", || {
             dce_copy::sink_guarded_byte_offset_allocs(body, &local_names)
-        });
-        changed |= crate::profile::time("post_opt.sink_cold_slot", || {
-            dce_copy::sink_cold_slot_allocs(body, &local_names)
         });
     }
 

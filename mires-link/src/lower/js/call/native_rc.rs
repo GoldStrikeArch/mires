@@ -3062,7 +3062,7 @@ impl JsCx<'_> {
                     (c_id, r_ref)
                 } else {
                     // Never pass a local `&mut Rc<T>` slot (`{ $b: e, $o: 0 }`) into the cold
-                    // `DropGlue(Rc<T>)` call: escaping `e` blocks `slot_deref` and
+                    // `DropGlue(Rc<T>)` call: escaping `e` blocks `physical_slots` and
                     // `unbox_single_slot_cell_arrays`, forcing `e = [rc]` heap allocations on
                     // every function entry. Read the cell carrier once and materialize
                     // `{ $b: [c], $o: 0 }` strictly inside the cold `$rc === 1` branch.
@@ -10439,9 +10439,9 @@ mod tests {
         );
         // Boxed local cell `e = [rc]` (from a call/clone, not a param cell) borrowed by
         // `drop_inline` (`BorrowView(Root::Cell)` + `NativeRcDrop`) must NOT escape `e` into
-        // `drop_rc_big({ $b: e, $o: 0 })`: `fn_opt` + `post_opt` (`slot_deref` +
-        // `unbox_single_slot_cell_arrays`) must unbox `e` completely so the hot `$rc > 1` path
-        // does ZERO `[rc]` or `{ $b, $o }` heap allocations.
+        // `drop_rc_big({ $b: e, $o: 0 })`: `fn_opt` + `post_opt` (`unbox_single_slot_cell_arrays`)
+        // must unbox `e` completely so the hot `$rc > 1` path does ZERO `[rc]` or `{ $b, $o }`
+        // heap allocations.
         let f_local_cell_drop_big = {
             let mut b = FuncBuilder::new(
                 mk_item(612),
